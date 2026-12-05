@@ -10,7 +10,8 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from .client import BRIDGE_AGENT, CLIENT_AGENT, chat, raw_complete
+from .client import (BRIDGE_AGENT, CLIENT_AGENT, chat, raw_complete,
+                     set_current_fleet, set_request_id)
 from .server import _make_server
 
 
@@ -206,6 +207,8 @@ def run_horde(state):
 
     def process_job(j):
         nonlocal kudos_earned, jobs_done, in_flight
+        set_current_fleet(state["fleet"])
+        set_request_id(str(j.get("id") or "")[:8])
         outcome = {"settled": False}
         with stats_lock:
             in_flight += 1

@@ -5,6 +5,7 @@ import sys
 
 from .agent import run_agent_swarm
 from .blackboard import Blackboard
+from .client import set_current_fleet
 from .config import load_config
 from .fleet import HERE, Fleet, RUNTIME
 from .horde import run_horde
@@ -27,6 +28,7 @@ def main():
 
     cfg, members, order = load_config(args.config)
     fleet = Fleet(cfg, members, order)
+    set_current_fleet(fleet)
 
     if args.command == "up":
         fleet.up()

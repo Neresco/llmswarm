@@ -13,9 +13,10 @@ import uuid
 from .agent import run_agent_swarm
 from .client import (CLIENT_AGENT, PASS_PARAMS, chat_with_tools,
                      completion_messages, get_request_id, healthy_members,
-                     log_request_end, log_request_start, msg_text, set_request_id,
-                     set_request_reasoning, set_serve_reasoning, _health_cache,
-                     _member_latencies)
+                     log_request_end, log_request_start,
+                     mark_member_unhealthy, msg_text, set_current_fleet,
+                     set_request_id, set_request_reasoning,
+                     set_serve_reasoning)
 from .config import (atomic_write, load_config, members_public, norm_members,
                      serialize_toml)
 from .fleet import HERE, Fleet, _alive
@@ -100,6 +101,29 @@ def _public_config(cfg, fleet):
     horde["has_api_key"] = has_key
     return {"serve": serve, "horde": horde,
             "members": members_public(fleet)}
+
+
+def _details_store(state):
+    state.setdefault("details_lock", threading.Lock())
+    state.setdefault("details_by_rid", {})
+    return state["details_lock"], state["details_by_rid"]
+
+
+def remember_details(state, rid, details):
+    """Keep the latest bounded set of per-request details for the UI."""
+    lock, store = _details_store(state)
+    with lock:
+        store[rid] = details
+        while len(store) > 50:
+            store.pop(next(iter(store)))
+
+
+def read_details(state, rid=None):
+    lock, store = _details_store(state)
+    with lock:
+        if rid and rid in store:
+            return store[rid]
+        return store[next(reversed(store))] if store else {}
 
 
 def make_handler(state):
@@ -270,8 +294,8 @@ def make_handler(state):
             }]
             self._send(200, out)
 
-        # Store last request details for UI display
-        state.setdefault("last_details", None)
+        # Store bounded per-request details for UI display.
+        _details_store(state)
         
         def do_GET(self):
             if self._local_only_blocked():
@@ -283,8 +307,14 @@ def make_handler(state):
             if self.path in ("/v1/models", "/v1/models/", "/models"):
                 self._send(200, {"object": "list", "data": [
                     {"id": "swarm", "object": "model", "owned_by": "llmswarm"}]})
-            elif self.path == "/api/last_details":
-                self._send(200, json.dumps(state.get("last_details", {})).encode())
+            elif self.path.startswith("/api/last_details"):
+                query = self.path.split("?", 1)[1] if "?" in self.path else ""
+                rid = None
+                for part in query.split("&"):
+                    key, _, value = part.partition("=")
+                    if key == "request_id":
+                        rid = value
+                self._send(200, json.dumps(read_details(state, rid)).encode())
             elif self.path in ("/api/stats", "/api/horde", "/api/horde_stats"):
                 stats = state.get("horde_stats", {})
                 if stats:
@@ -346,7 +376,11 @@ def make_handler(state):
             elif self.path == "/api/metrics":
                 # Per-member latency and success stats
                 metrics = {}
-                for name, calls in _member_latencies.items():
+                fleet = state["fleet"]
+                with fleet.metrics_lock:
+                    latencies = {k: list(v)
+                                 for k, v in fleet.member_latencies.items()}
+                for name, calls in latencies.items():
                     total = len(calls)
                     success = sum(1 for _, s in calls if s)
                     avg_latency = sum(l for l, _ in calls) / total if total else 0
@@ -395,6 +429,7 @@ def make_handler(state):
                 req["messages"] = self._completion_messages(req)
             # Set request ID for structured logging
             set_request_id(str(uuid.uuid4())[:8])
+            set_current_fleet(state["fleet"])
             
             # Optional raw-request debug dump: touch .swarm/dump_requests.
             # Suppressed while quiet is on (privacy: no plaintext prompt dumps).
@@ -471,7 +506,7 @@ def make_handler(state):
                             timeout=6000, params=params)
                     except Exception:
                         # one failover to the next healthy member
-                        _health_cache[fast_member] = (time.time(), False)
+                        mark_member_unhealthy(state["fleet"], fast_member)
                         if len(active) < 2:
                             raise
                         fast_member = active[1]
@@ -690,12 +725,12 @@ def make_handler(state):
                 resp["member_status"] = member_status
             if member_details:
                 resp["member_details"] = member_details
-                state["last_details"] = {
+                remember_details(state, get_request_id(), {
                     "request_id": get_request_id(),
                     "timestamp": time.time(),
                     "members": member_details,
                     "final": final[:2000],
-                }
+                })
             resp["request_id"] = get_request_id()
             log_request_end(final[:50], time.time() - t0_start)
             if stream:

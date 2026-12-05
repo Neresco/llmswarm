@@ -1,5 +1,6 @@
 """Chat client: call one member endpoint (retry/stream/tools), health gate,
 reasoning control and per-request logging."""
+import contextvars
 import json
 import re
 import socket
@@ -8,6 +9,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 
 PASS_PARAMS = ("temperature", "max_tokens", "top_p", "presence_penalty",
@@ -159,16 +161,67 @@ def completion_messages(req):
     return messages
 
 
-# Request tracking for structured logging
-_request_id = None
-_member_latencies = {}  # member -> list of (latency, success)
+# Per-request state is context-local; fleet metrics live on the Fleet.
+_UNSET = object()
+_request_id_var = contextvars.ContextVar("llmswarm_request_id", default=None)
+_current_fleet_var = contextvars.ContextVar("llmswarm_current_fleet", default=None)
+_serve_reasoning_var = contextvars.ContextVar("llmswarm_serve_reasoning", default="off")
+_request_reasoning_var = contextvars.ContextVar("llmswarm_request_reasoning", default=None)
+
+
+def _norm_serve(value):
+    return value if value in ("on", "off") else "off"
+
+
+def _norm_request(value):
+    # pi sends reasoning_effort levels; any level means thinking is wanted.
+    if value in ("off", "none"):
+        return "off"
+    if value in ("on", "minimal", "low", "medium", "high"):
+        return "on"
+    return None
+
 
 def set_request_id(rid):
-    global _request_id
-    _request_id = rid
+    _request_id_var.set(rid)
 
 def get_request_id():
-    return _request_id
+    return _request_id_var.get()
+
+def set_current_fleet(fleet):
+    _current_fleet_var.set(fleet)
+
+def get_current_fleet():
+    return _current_fleet_var.get()
+
+def set_serve_reasoning(value):
+    _serve_reasoning_var.set(_norm_serve(value))
+
+def set_request_reasoning(value):
+    _request_reasoning_var.set(_norm_request(value))
+
+
+@contextmanager
+def request_context(request_id=_UNSET, fleet=_UNSET,
+                    serve_reasoning=_UNSET, request_reasoning=_UNSET):
+    """Bind request-scoped values for this thread/task and restore them after."""
+    tokens = []
+    if request_id is not _UNSET:
+        tokens.append((_request_id_var, _request_id_var.set(request_id)))
+    if fleet is not _UNSET:
+        tokens.append((_current_fleet_var, _current_fleet_var.set(fleet)))
+    if serve_reasoning is not _UNSET:
+        tokens.append((_serve_reasoning_var,
+                       _serve_reasoning_var.set(_norm_serve(serve_reasoning))))
+    if request_reasoning is not _UNSET:
+        tokens.append((_request_reasoning_var,
+                       _request_reasoning_var.set(_norm_request(request_reasoning))))
+    try:
+        yield
+    finally:
+        for var, token in reversed(tokens):
+            var.reset(token)
+
 
 def log_request_start(problem_preview):
     rid = get_request_id()
@@ -178,19 +231,22 @@ def log_request_end(final_preview, elapsed):
     rid = get_request_id()
     print(f"[req:{rid}] END ({elapsed:.1f}s): {final_preview[:50]}...", file=sys.stderr)
 
-def log_member_call(name, latency, success):
+def log_member_call(name, latency, success, fleet=None):
     rid = get_request_id()
     status = "OK" if success else "FAIL"
     print(f"[req:{rid}] member {name}: {latency:.1f}s {status}", file=sys.stderr)
-    _member_latencies.setdefault(name, []).append((latency, success))
-    # feed the health gate: live traffic marks members up/down
-    _health_cache[name] = (time.time(), True) if success else (time.time(), False)
+    target = fleet if fleet is not None else get_current_fleet()
+    if target is not None:
+        with target.metrics_lock:
+            target.member_latencies.setdefault(name, []).append((latency, success))
+            # feed the health gate: live traffic marks members up/down
+            target.health_cache[name] = (time.time(), bool(success))
 
 
 # TCP health gate: members whose TCP port never answers (dropped SYNs, dead
 # host) are skipped for fan-out; a busy-but-listening llama.cpp still accepts
-# connections, so busy members are never mistaken for dead ones.
-_health_cache = {}   # name -> (timestamp, alive)
+# connections, so busy members are never mistaken for dead ones. The cache is
+# owned by the Fleet that created the member set.
 HEALTH_TTL = 15.0
 HEALTH_CONNECT_TIMEOUT = 2.0
 
@@ -218,7 +274,8 @@ def healthy_members(fleet, active, use_cache=True):
             # the master, not a direct endpoint, so there is nothing to probe.
             alive.append(n)
             continue
-        hit = _health_cache.get(n) if use_cache else None
+        with fleet.metrics_lock:
+            hit = fleet.health_cache.get(n) if use_cache else None
         if hit and now - hit[0] < HEALTH_TTL:
             if hit[1]:
                 alive.append(n)
@@ -227,7 +284,8 @@ def healthy_members(fleet, active, use_cache=True):
     if stale:
         with ThreadPoolExecutor(max_workers=min(8, len(stale))) as ex:
             for n, ok in zip(stale, ex.map(lambda x: _tcp_probe(fleet.members[x]), stale)):
-                _health_cache[n] = (now, ok)
+                with fleet.metrics_lock:
+                    fleet.health_cache[n] = (now, ok)
                 if ok:
                     alive.append(n)
                 else:
@@ -237,32 +295,20 @@ def healthy_members(fleet, active, use_cache=True):
     unreachable = [n for n in active if n not in alive]
     return alive, unreachable
 
+def mark_member_unhealthy(fleet, name):
+    """Record a failed call in the fleet-owned health cache."""
+    with fleet.metrics_lock:
+        fleet.health_cache[name] = (time.time(), False)
+
+
 # Reasoning/thinking control. serve.reasoning sets the default for members
 # configured as "auto"; a request may override with {"reasoning": "on"|"off"}.
-_reasoning_ctx = {"serve_default": "off", "request": None}
-
-
-def set_serve_reasoning(value):
-    _reasoning_ctx["serve_default"] = value if value in ("on", "off") else "off"
-
-
-def set_request_reasoning(value):
-    # pi sends reasoning_effort (minimal/low/medium/high) or reasoning on/off;
-    # any effort level means thinking is wanted -> force on, never drop to None.
-    if value in ("off", "none"):
-        _reasoning_ctx["request"] = "off"
-    elif value in ("on", "minimal", "low", "medium", "high"):
-        _reasoning_ctx["request"] = "on"
-    else:
-        _reasoning_ctx["request"] = None
-
-
 def reasoning_fields(member):
     """Wire fields that enable/disable thinking for one member's endpoint."""
-    setting = _reasoning_ctx["request"]
+    setting = _request_reasoning_var.get()
     if setting is None:
         setting = member.reasoning if getattr(member, "reasoning", "auto") in ("on", "off") \
-            else _reasoning_ctx["serve_default"]
+            else _serve_reasoning_var.get()
     on = setting == "on"
     style = getattr(member, "reasoning_style", "chat_template_kwargs")
     if style == "chat_template_kwargs":      # llama.cpp >= b4000, vLLM (Qwen et al.)

@@ -6,6 +6,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 from pathlib import Path
@@ -257,14 +258,22 @@ def test_validate_config_agent_mode():
 
 
 def test_metrics_tracking():
-    """Test that member latency tracking works."""
-    # Simulate calls (metrics state lives in the client module)
-    client._member_latencies = {}
-    swarm.log_member_call("test", 1.5, True)
-    swarm.log_member_call("test", 2.5, False)
-
-    assert "test" in client._member_latencies
-    assert len(client._member_latencies["test"]) == 2
+    """Member latency/health state is owned by the active Fleet."""
+    class F:
+        def __init__(self):
+            self.metrics_lock = threading.Lock()
+            self.member_latencies = {}
+            self.health_cache = {}
+    fleet = F()
+    previous = client.get_current_fleet()
+    client.set_current_fleet(fleet)
+    try:
+        swarm.log_member_call("test", 1.5, True)
+        swarm.log_member_call("test", 2.5, False)
+        assert len(fleet.member_latencies["test"]) == 2
+        assert fleet.health_cache["test"][1] is False
+    finally:
+        client.set_current_fleet(previous)
     
     print("✓ test_metrics_tracking passed")
 
@@ -800,6 +809,44 @@ def test_onboarding_horde_keys():
     print("\u2713 test_onboarding_horde_keys passed")
 
 
+def test_request_context_isolated_between_threads():
+    """Request id and reasoning overrides do not leak between threads."""
+    class M:
+        reasoning = "auto"
+        reasoning_style = "chat_template_kwargs"
+    results = {}
+    def worker(rid):
+        with client.request_context(request_id=rid, serve_reasoning="on",
+                                    request_reasoning="off"):
+            results[rid] = (client.get_request_id(),
+                            client.reasoning_fields(M()))
+    threads = [threading.Thread(target=worker, args=(rid,))
+               for rid in ("alpha", "beta")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results["alpha"][0] == "alpha"
+    assert results["beta"][0] == "beta"
+    assert results["alpha"][1] == {"chat_template_kwargs":
+                                    {"enable_thinking": False}}
+    assert results["beta"][1] == results["alpha"][1]
+    print("\u2713 test_request_context_isolated_between_threads passed")
+
+
+def test_last_details_keyed_and_bounded():
+    """UI details are keyed by request id and capped at 50 entries."""
+    state = {}
+    for i in range(60):
+        rid = "r%d" % i
+        server_mod.remember_details(state, rid, {"request_id": rid})
+    assert len(state["details_by_rid"]) == 50
+    assert "r0" not in state["details_by_rid"]
+    assert server_mod.read_details(state, "r59")["request_id"] == "r59"
+    assert server_mod.read_details(state)["request_id"] == "r59"
+    print("\u2713 test_last_details_keyed_and_bounded passed")
+
+
 if __name__ == "__main__":
     print("Running LLMSwarm tests...\n")
     
@@ -837,5 +884,7 @@ if __name__ == "__main__":
     test_serialize_toml_preserves_unknown_keys()
     test_atomic_write()
     test_onboarding_horde_keys()
+    test_request_context_isolated_between_threads()
+    test_last_details_keyed_and_bounded()
     
     print("\n✓ All tests passed!")

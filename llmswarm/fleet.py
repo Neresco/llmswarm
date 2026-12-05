@@ -9,6 +9,7 @@ import os
 import shlex
 import signal
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -165,6 +166,10 @@ class Fleet:
         self.cfg = cfg
         self.members = members
         self.order = order
+        # Per-fleet runtime metrics/health (never shared between fleets/threads).
+        self.health_cache = {}
+        self.member_latencies = {}
+        self.metrics_lock = threading.Lock()
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
         self.pidfile = RUNTIME_DIR / "pids.json"
 

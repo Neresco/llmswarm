@@ -11,9 +11,11 @@ agent can query for relevant prior findings.
 """
 from .blackboard import Blackboard
 from .client import (chat, chat_stream, chat_with_tools, chat_with_retry,
-                     completion_messages, healthy_members, log_member_call,
-                     msg_text, raw_complete, reasoning_fields,
-                     set_request_reasoning, set_serve_reasoning)
+                     completion_messages, get_current_fleet, get_request_id,
+                     healthy_members, log_member_call, mark_member_unhealthy,
+                     msg_text, raw_complete, reasoning_fields, request_context,
+                     set_current_fleet, set_request_id, set_request_reasoning,
+                     set_serve_reasoning)
 from .config import (atomic_write, load_config, members_public, norm_members,
                      serialize_toml, toml_str, validate_config)
 from .fleet import HERE, RUNTIME, RUNTIME_DIR, Fleet, Member, _alive
@@ -27,8 +29,10 @@ from .cli import main
 __all__ = [
     "Blackboard",
     "chat", "chat_stream", "chat_with_tools", "chat_with_retry",
-    "completion_messages", "healthy_members", "log_member_call", "msg_text",
-    "raw_complete", "reasoning_fields", "set_request_reasoning",
+    "completion_messages", "get_current_fleet", "get_request_id",
+    "healthy_members", "log_member_call", "mark_member_unhealthy",
+    "msg_text", "raw_complete", "reasoning_fields", "request_context",
+    "set_current_fleet", "set_request_id", "set_request_reasoning",
     "set_serve_reasoning",
     "atomic_write", "load_config", "members_public", "norm_members",
     "serialize_toml", "toml_str", "validate_config",
