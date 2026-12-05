@@ -16,9 +16,52 @@ from .client import (CLIENT_AGENT, PASS_PARAMS, chat_with_tools,
                      set_request_reasoning, set_serve_reasoning, _health_cache,
                      _member_latencies)
 from .config import load_config, members_public, norm_members, serialize_toml
-from .fleet import Fleet, _alive
+from .fleet import HERE, Fleet, _alive
 from .swarm import JUDGE_CHAT_SYSTEM, run_ensemble_chat, run_solo, run_swarm
 from .ui import UI_HTML
+
+
+BOOT_FIELDS = ("model", "port", "ctx", "device", "rpc", "host",
+               "engine", "ssh", "remote_bin", "flags", "env")
+
+
+def _with_boot_fields(rows, raw_rows):
+    """Keep launch-only member fields when UI saves normalize the member rows."""
+    raw = {r.get("name"): r for r in raw_rows if isinstance(r, dict)}
+    out = []
+    for row in rows:
+        merged = dict(row)
+        src = raw.get(row.get("name"), {})
+        for key in BOOT_FIELDS:
+            if key in src and merged.get(key) is None:
+                merged[key] = src[key]
+        merged.setdefault("port", 8080)
+        merged.setdefault("ctx", 8192)
+        merged.setdefault("engine", "llama.cpp")
+        merged.setdefault("ssh", True)
+        out.append(merged)
+    return out
+
+
+def _restart_key(rows):
+    """Process-bound member settings; used to decide whether a save needs restart."""
+    def stable(value):
+        if isinstance(value, dict):
+            return tuple(sorted((str(k), str(v)) for k, v in value.items()))
+        if isinstance(value, (list, tuple)):
+            return tuple(str(v) for v in value)
+        return value
+
+    return sorted(
+        (str(r.get("name", "")), str(r.get("model", "") or ""),
+         int(r.get("port", 8080) or 8080), int(r.get("ctx", 8192) or 8192),
+         str(r.get("device", "") or ""), str(r.get("rpc", "") or ""),
+         str(r.get("host", "") or ""), str(r.get("engine", "llama.cpp")),
+         bool(r.get("ssh", True)), stable(r.get("flags", [])),
+         stable(r.get("env", {})))
+        for r in rows
+        if isinstance(r, dict) and not r.get("url") and not r.get("horde_model")
+    )
 
 
 def make_handler(state):
@@ -663,7 +706,8 @@ def make_handler(state):
                 self._send(404, {"error": "unknown member: %s" % name})
                 return
             new = bool(body.get("enabled", not fleet.members[name].enabled))
-            rows = norm_members(state["cfg"].get("member", []))
+            raw_rows = state["cfg"].get("member", [])
+            rows = _with_boot_fields(norm_members(raw_rows), raw_rows)
             for r in rows:
                 if r["name"] == name:
                     r["enabled"] = new
@@ -682,9 +726,9 @@ def make_handler(state):
             fleet = state["fleet"]
             try:
                 # absent "members" = serve-params-only save; keep existing
-                new_members = (norm_members(body["members"])
-                               if "members" in body
-                               else norm_members(state["cfg"]["member"]))
+                raw_rows = (body["members"] if "members" in body
+                            else state["cfg"].get("member", []))
+                new_members = _with_boot_fields(norm_members(raw_rows), raw_rows)
             except Exception as e:
                 self._send(400, {"error": "bad members: %s" % e})
                 return
@@ -693,17 +737,8 @@ def make_handler(state):
             # restart needed only when LOCAL (managed) members change; edits
             # to connect-only url members AND horde-routed members (master,
             # no local process) are live config. Both are excluded here.
-            old_key = sorted(
-                (m.name, m.model, m.port, m.ctx, m.device, m.rpc)
-                for name in fleet.order for m in [fleet.members[name]]
-                if not m.url and not m.is_horde()
-            )
-            new_key = sorted(
-                (m["name"], m["model"], m["port"], m["ctx"],
-                 m.get("device", ""), m.get("rpc", ""))
-                for m in new_members
-                if not m.get("url") and not m.get("horde_model")
-            )
+            old_key = _restart_key(state["cfg"].get("member", []))
+            new_key = _restart_key(raw_rows)
             needs_restart = old_key != new_key
             scfg = body.get("serve", {})
             old_serve = state["cfg"]["serve"]

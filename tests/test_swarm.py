@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Basic tests for LLMSwarm core functionality."""
+import io
 import json
 import os
 import sqlite3
 import sys
 import tempfile
 import time
+import urllib.error
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -14,7 +16,9 @@ sys.path.insert(0, str(HERE))
 # Import the package (implementation now lives in the llmswarm/ package).
 # `client` holds the mutable per-member metrics state the tests assert on.
 import llmswarm as swarm
+from llmswarm import cli as cli_mod
 from llmswarm import client
+from llmswarm import server as server_mod
 
 
 def test_msg_text():
@@ -513,6 +517,88 @@ def test_chat_routes_horde_member():
     print("\u2713 test_chat_routes_horde_member passed")
 
 
+def test_save_boot_fields_preserved():
+    """UI normalization must not erase launch-only member settings."""
+    rows = [{"name": "local", "model": "models/m.gguf", "port": 8081,
+             "ctx": 16384, "device": "VULKAN0", "enabled": True}]
+    normed = swarm.norm_members(rows)
+    merged = server_mod._with_boot_fields(normed, rows)
+    assert merged[0]["model"] == "models/m.gguf"
+    assert merged[0]["ctx"] == 16384
+    assert server_mod._restart_key(rows) == server_mod._restart_key(merged)
+    toml = swarm.serialize_toml({"llama": {}, "serve": {}, "member": rows}, merged)
+    assert 'model = "models/m.gguf"' in toml
+    assert "port = 8081" in toml
+    assert "ctx = 16384" in toml
+    assert 'device = "VULKAN0"' in toml
+    assert server_mod.HERE.exists()  # dump_requests path resolves
+    print("\u2713 test_save_boot_fields_preserved passed")
+
+
+def test_chat_preserves_http_error_for_horde_retry():
+    """chat() keeps HTTPError (and body) so the judge 503 ladder can retry."""
+    class M:
+        name = "m1"
+        base = "http://m1"
+        temperature = None
+        system_prompt = ""
+        system_prompt_enabled = False
+        reasoning = "off"
+        reasoning_style = "none"
+        def is_horde(self):
+            return False
+    class F:
+        members = {"m1": M()}
+    def fake_urlopen(req, timeout=None):
+        raise urllib.error.HTTPError(
+            req.full_url, 503, "Service Unavailable", {},
+            io.BytesIO(b"sending requests too quickly, try again in 5 seconds"))
+    orig = client.urllib.request.urlopen
+    client.urllib.request.urlopen = fake_urlopen
+    try:
+        try:
+            client.chat(F(), "m1", [{"role": "user", "content": "hi"}])
+        except urllib.error.HTTPError as e:
+            assert e.code == 503
+            assert "try again in 5" in e.detail
+        else:
+            raise AssertionError("expected HTTPError")
+    finally:
+        client.urllib.request.urlopen = orig
+    print("\u2713 test_chat_preserves_http_error_for_horde_retry passed")
+
+
+def test_cli_agent_mode_assigns_judge():
+    """Agent mode resolves a judge instead of using an unbound local."""
+    class M:
+        def __init__(self, role="worker"):
+            self.enabled = True
+            self.role = role
+    members = {"a": M(), "b": M("judge")}
+    captured = {}
+    orig = (sys.argv, cli_mod.load_config, cli_mod.Fleet, cli_mod.Blackboard,
+            cli_mod.run_agent_swarm)
+    try:
+        sys.argv = ["swarm.py", "ask", "--mode", "agent",
+                    "--problem", "p", "--config", "x"]
+        cli_mod.load_config = lambda path: (
+            {"llama": {}, "serve": {}}, members, ["a", "b"])
+        cli_mod.Fleet = lambda cfg, mem, order: object()
+        cli_mod.Blackboard = lambda *a, **k: object()
+        def fake_run(fleet, bb, problem, active, judge, tools=None):
+            captured["judge"] = judge
+            captured["active"] = active
+            return "ok", {}, {}
+        cli_mod.run_agent_swarm = fake_run
+        cli_mod.main()
+        assert captured["judge"] == "b"
+        assert captured["active"] == ["a", "b"]
+    finally:
+        (sys.argv, cli_mod.load_config, cli_mod.Fleet, cli_mod.Blackboard,
+         cli_mod.run_agent_swarm) = orig
+    print("\u2713 test_cli_agent_mode_assigns_judge passed")
+
+
 if __name__ == "__main__":
     print("Running LLMSwarm tests...\n")
     
@@ -535,5 +621,8 @@ if __name__ == "__main__":
     test_horde_pop_contract()
     test_raw_complete_forwards_genkey()
     test_chat_routes_horde_member()
+    test_save_boot_fields_preserved()
+    test_chat_preserves_http_error_for_horde_retry()
+    test_cli_agent_mode_assigns_judge()
     
     print("\n✓ All tests passed!")

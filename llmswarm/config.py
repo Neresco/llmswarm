@@ -196,6 +196,20 @@ def serialize_toml(cfg, members_rows):
         lines.append("[[member]]")
         lines.append("name = " + toml_str(m["name"]))
         lines.append("url = " + toml_str(m.get("url", "")))
+        if not m.get("url") and not m.get("horde_model"):
+            if m.get("model"):
+                lines.append("model = " + toml_str(m["model"]))
+            lines.append("port = %d" % int(m.get("port", 8080) or 8080))
+            lines.append("ctx = %d" % int(m.get("ctx", 8192) or 8192))
+            for k in ("host", "engine", "device", "rpc", "remote_bin"):
+                if m.get(k):
+                    lines.append(f"{k} = " + toml_str(m[k]))
+            if m.get("ssh") is False:
+                lines.append("ssh = false")
+            if m.get("flags"):
+                lines.append("flags = " + toml_str(m["flags"]))
+            if m.get("env"):
+                lines.append("env = " + toml_str(m["env"]))
         if m.get("temperature") is not None:
             lines.append("temperature = " + str(float(m["temperature"])))
         lines.append("enabled = " + ("true" if m.get("enabled", True) else "false"))

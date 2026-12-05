@@ -74,13 +74,13 @@ def main():
     if not active:
         print("no enabled members (check enabled=true in swarm.toml)", file=sys.stderr)
         sys.exit(1)
+    role_j = [n for n in active if getattr(members[n], "role", "worker") == "judge"]
+    judge = args.judge or (role_j[0] if role_j else active[-1])
     if args.mode == "solo":
         name = args.member or active[0]
         final, status, details = run_solo(fleet, bb, problem, name)
         print(final)
     elif args.mode == "ensemble":
-        role_j = [n for n in active if getattr(members[n], "role", "worker") == "judge"]
-        judge = args.judge or (role_j[0] if role_j else active[-1])
         final, status, details = run_ensemble(fleet, bb, problem, active, judge)
         print(final)
     elif args.mode == "agent":

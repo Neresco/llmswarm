@@ -266,8 +266,8 @@ def run_horde(state):
                     # honour koboldcpp's "try again in N seconds"
                     delay = 2.0 * (attempt + 1)
                     try:
-                        m = re.search(r"try again in (\d+)",
-                                      e.read().decode(errors="replace"))
+                        detail = getattr(e, "detail", "") or str(e)
+                        m = re.search(r"try again in (\d+)", detail)
                         if m:
                             delay = int(m.group(1)) + 1.0
                     except Exception:

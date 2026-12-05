@@ -301,9 +301,10 @@ def chat(fleet, name, messages, temperature=0.7, max_tokens=2048, timeout=6000, 
         log_member_call(name, latency, True)
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:300]
+        e.detail = detail  # callers retry on the real HTTPError, with its body
         latency = time.time() - t0
         log_member_call(name, latency, False)
-        raise RuntimeError(f"member {name} HTTP {e.code}: {detail}") from e
+        raise
     msg = out["choices"][0]["message"]
     text = msg.get("content") or ""
     if not text.strip():
