@@ -1,4 +1,5 @@
 """HTTP handler + server factory for the OpenAI-compatible facade and UI."""
+import hmac
 import ipaddress
 import json
 import os
@@ -64,6 +65,42 @@ def _restart_key(rows):
     )
 
 
+def _is_loopback(peer):
+    try:
+        return ipaddress.ip_address(peer).is_loopback
+    except Exception:
+        return False
+
+
+def _remote_authorized(peer, headers, cfg):
+    """Loopback is trusted; remote clients need a configured bearer token."""
+    if _is_loopback(peer):
+        return True
+    token = cfg.get("serve", {}).get("api_token", "")
+    if not token:
+        return False
+    supplied = headers.get("Authorization", "")
+    if supplied.startswith("Bearer "):
+        supplied = supplied[7:]
+    else:
+        supplied = headers.get("X-API-Key", "")
+    return hmac.compare_digest(str(supplied), str(token))
+
+
+def _public_config(cfg, fleet):
+    """Config for the local UI, with secrets replaced by presence flags."""
+    serve = dict(cfg.get("serve", {}))
+    has_token = bool(serve.get("api_token"))
+    serve["api_token"] = "***" if has_token else ""
+    serve["has_api_token"] = has_token
+    horde = dict(cfg.get("horde", {}))
+    has_key = bool(horde.get("api_key"))
+    horde["api_key"] = "***" if has_key else ""
+    horde["has_api_key"] = has_key
+    return {"serve": serve, "horde": horde,
+            "members": members_public(fleet)}
+
+
 def make_handler(state):
     """HTTP handler class factory; the server itself is run by run_serve/run_horde."""
     import http.server
@@ -91,6 +128,10 @@ def make_handler(state):
             except Exception:
                 # unparseable peer address: treat as non-local (safer default)
                 return True
+
+        def _remote_api_authorized(self):
+            return _remote_authorized(self.client_address[0], self.headers,
+                                      state["cfg"])
 
         def _send(self, code, payload, sse=False):
             if sse:
@@ -235,6 +276,9 @@ def make_handler(state):
             if self._local_only_blocked():
                 self._send(403, {"error": "this endpoint is only available from the local host (127.0.0.1)"})
                 return
+            if not self._remote_api_authorized():
+                self._send(401, {"error": "authorization required for remote API"})
+                return
             if self.path in ("/v1/models", "/v1/models/", "/models"):
                 self._send(200, {"object": "list", "data": [
                     {"id": "swarm", "object": "model", "owned_by": "llmswarm"}]})
@@ -247,11 +291,8 @@ def make_handler(state):
                 else:
                     self._send(200, {"error": "serve mode: no horde stats"})
             elif self.path == "/api/config":
-                self._send(200, json.dumps({
-                    "serve": state["cfg"]["serve"],
-                    "horde": state["cfg"].get("horde", {}),
-                    "members": members_public(state["fleet"]),
-                }).encode())
+                self._send(200, json.dumps(
+                    _public_config(state["cfg"], state["fleet"])).encode())
             elif self.path == "/api/horde_models":
                 # Live text-model roster proxied from the cluster (same query
                 # KoboldHordeOverseer uses). There is no public roster WITHOUT
@@ -328,6 +369,9 @@ def make_handler(state):
         def do_POST(self):
             if self._local_only_blocked():
                 self._send(403, {"error": "this endpoint is only available from the local host (127.0.0.1)"})
+                return
+            if not self._remote_api_authorized():
+                self._send(401, {"error": "authorization required for remote API"})
                 return
             if self.path == "/api/save":
                 self._save(self._read_body())
@@ -744,7 +788,7 @@ def make_handler(state):
             old_serve = state["cfg"]["serve"]
             new_cfg = dict(state["cfg"])
             new_cfg["serve"] = {**old_serve, **scfg,
-                                "host": old_serve.get("host", "0.0.0.0")}
+                                "host": old_serve.get("host", "127.0.0.1")}
             hcfg_in = body.get("horde", {})
             old_horde = state["cfg"].get("horde", {})
             if hcfg_in:
@@ -782,7 +826,7 @@ def make_handler(state):
 def _make_server(state):
     import http.server
     scfg = state["cfg"].get("serve", {})
-    host = scfg.get("host", "0.0.0.0")
+    host = scfg.get("host", "127.0.0.1")
     port = scfg.get("port", 5100)
     print(f"swarm serving on http://{host}:{port}  (ui at /ui, config at /api/config)")
     server = http.server.ThreadingHTTPServer((host, port), make_handler(state))

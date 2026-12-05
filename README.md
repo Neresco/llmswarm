@@ -42,16 +42,27 @@ Model = `swarm`. Configure `[serve]` in swarm.toml (or live in the web UI):
 
 ```toml
 [serve]
-host = "0.0.0.0"
+host = "127.0.0.1"    # loopback default; set api_token before exposing
 port = 5100
 mode = "swarm"        # ensemble (default) | swarm | solo | agent
 judge = "bravo"       # merger for ensemble/agent modes
+# api_token = "change-me"          # required for remote /v1/* access
+agent_tools = []                   # opt-in: read, ls, grep, write, bash
+agent_tool_root = ".swarm/agent_work"
 spread_roles = true   # swarm: planner/critic/synth on distinct members
 # Pin exact members to swarm roles (skips rotation); unset = auto-assign
 # swarm_planner = "Qwen3.8-flash-Next-uncensored"
 # swarm_critic  = "Qwen3.8-Dominatrix"
 # swarm_synth   = "Hemmingway"
 ```
+
+The web UI and all `/api/*` routes stay loopback-only. The OpenAI-compatible
+`/v1/*` API also defaults to loopback; if you set `host` to a LAN address, set
+`api_token` and send `Authorization: Bearer <token>` (or `X-API-Key`) from remote
+clients. `/api/config` redacts `api_key` and `api_token` and only reports whether
+they are set. Agent tools are disabled by default: add only the names you want to
+`agent_tools`; `bash` runs without a shell and all file tools are confined to
+`agent_tool_root`.
 
 - `ensemble`: every member answers the conversation in parallel; the judge
   merges into one reply. The judge sees the conversation + all candidates.

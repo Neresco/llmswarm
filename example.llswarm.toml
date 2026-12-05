@@ -12,7 +12,7 @@ path = ".swarm/blackboard.sqlite"
 retention_days = 0.0
 
 [serve]
-host = "0.0.0.0"
+host = "127.0.0.1"         # loopback by default; set api_token before exposing
 port = 5100
 mode = "ensemble"          # ensemble = all enabled members answer, judge merges
 reasoning = "off"          # default reasoning control: off | auto | on
@@ -25,6 +25,11 @@ reasoning = "off"          # default reasoning control: off | auto | on
 # swarm_synth = "Hemmingway-1-Heretic-MTP-V3-Final"
 member_timeout = 0.0       # per-member timeout for serve-mode fan-out (0 = off)
 judge = "Hemmingway_Qwen-27B"
+# Remote /v1/* clients need Authorization: Bearer <api_token> when host is not loopback.
+# api_token = "change-me"
+# Agent tools are opt-in: read, ls, grep, write, bash.
+agent_tools = []
+agent_tool_root = ".swarm/agent_work"
 
 [horde]
 cluster = "https://stablehorde.net"

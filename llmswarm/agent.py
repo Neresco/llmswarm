@@ -1,9 +1,14 @@
 """Agent mode: each member runs an independent tool-using agent loop."""
 import json
+import shlex
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from .client import chat, chat_stream, chat_with_tools, msg_text
+from .fleet import RUNTIME
 
 
 AGENT_SYSTEM = (
@@ -15,58 +20,74 @@ AGENT_SYSTEM = (
 MAX_AGENT_ITERATIONS = 10
 
 
-def execute_tool(tool_name, arguments, cwd=None):
-    """Execute a tool call. Returns result string."""
+TOOL_ALIASES = {
+    "read_file": "read",
+    "run_command": "bash",
+    "execute": "bash",
+    "list_directory": "ls",
+    "write_file": "write",
+    "search": "grep",
+}
+
+
+def _safe_path(path, root):
+    p = Path(path or "")
+    if not p.is_absolute():
+        p = root / p
+    p = p.resolve()
+    if p != root and root not in p.parents:
+        raise ValueError("path outside agent tool root")
+    return p
+
+
+def execute_tool(tool_name, arguments, cwd=None, allowed=None, root=None):
+    """Run an explicitly allowed tool, confined to root. Returns result string."""
+    tool_name = TOOL_ALIASES.get(tool_name, tool_name)
+    allowed = set(allowed or ())
+    if tool_name not in allowed:
+        return f"Tool error: '{tool_name}' is not allowed. " \
+               f"Allowed: {sorted(allowed) or 'none'}"
+    root = Path(root or RUNTIME / "agent_work").resolve()
+    print(f"[agent] tool={tool_name} args={str(arguments)[:200]}",
+          file=sys.stderr)
     try:
-        if tool_name == "read" or tool_name == "read_file":
-            path = arguments.get("path", "")
+        if tool_name == "read":
+            path = _safe_path(arguments.get("path", ""), root)
             with open(path, "r") as f:
-                content = f.read()
-            return content[:10000]  # Cap output
-        
-        elif tool_name == "bash" or tool_name == "run_command" or tool_name == "execute":
-            import subprocess
-            cmd = arguments.get("command", "")
-            result = subprocess.run(
-                cmd, shell=True, capture_output=True, text=True,
-                timeout=30, cwd=cwd or "/"
-            )
-            output = result.stdout + result.stderr
-            return output[:10000]
-        
-        elif tool_name == "ls" or tool_name == "list_directory":
-            import subprocess
-            path = arguments.get("path", ".")
-            result = subprocess.run(
-                ["ls", "-la", path], capture_output=True, text=True, timeout=10
-            )
-            return result.stdout[:5000]
-        
-        elif tool_name == "write" or tool_name == "write_file":
-            path = arguments.get("path", "")
-            content = arguments.get("content", "")
+                return f.read()[:10000]
+        if tool_name == "write":
+            path = _safe_path(arguments.get("path", ""), root)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = str(arguments.get("content", ""))
             with open(path, "w") as f:
                 f.write(content)
             return f"Written {len(content)} bytes to {path}"
-        
-        elif tool_name == "grep" or tool_name == "search":
-            import subprocess
-            pattern = arguments.get("pattern", arguments.get("query", ""))
-            path = arguments.get("path", ".")
+        if tool_name == "ls":
+            path = _safe_path(arguments.get("path", "."), root)
             result = subprocess.run(
-                ["grep", "-r", "-n", pattern, path],
-                capture_output=True, text=True, timeout=10
-            )
+                ["ls", "-la", str(path)], capture_output=True, text=True,
+                timeout=10, cwd=root)
+            return result.stdout[:5000] or result.stderr[:5000]
+        if tool_name == "grep":
+            pattern = str(arguments.get("pattern", arguments.get("query", "")))
+            path = _safe_path(arguments.get("path", "."), root)
+            result = subprocess.run(
+                ["grep", "-r", "-n", pattern, str(path)],
+                capture_output=True, text=True, timeout=10, cwd=root)
             return result.stdout[:10000] or "(no matches)"
-        
-        else:
-            return f"Unknown tool: {tool_name}. Available: read, bash, ls, write, grep"
-            
+        if tool_name == "bash":
+            argv = shlex.split(str(arguments.get("command", "")))
+            if not argv:
+                return "Tool error: empty command"
+            result = subprocess.run(
+                argv, capture_output=True, text=True, timeout=30, cwd=root)
+            return (result.stdout + result.stderr)[:10000]
     except Exception as e:
         return f"Tool error: {e}"
 
 
-def run_agent_member(fleet, name, messages, tools, timeout=300):
+def run_agent_member(fleet, name, messages, tools, timeout=300,
+                     allowed=None, root=None):
     """Run a single member as an agent loop. Returns (final_text, tool_history)."""
     tool_history = []
     current_messages = list(messages)
@@ -104,7 +125,8 @@ def run_agent_member(fleet, name, messages, tools, timeout=300):
             tool_history.append({"tool": tool_name, "args": arguments, "iteration": iteration})
             
             # Execute tool
-            result = execute_tool(tool_name, arguments)
+            result = execute_tool(tool_name, arguments,
+                                  allowed=allowed, root=root)
             
             # Add tool result message
             current_messages.append({
@@ -130,6 +152,21 @@ def run_agent_swarm(fleet, bb, problem, member_names, judge, messages=None, tool
         msgs.append({"role": "user", "content": problem})
         messages = msgs
     
+    serve_cfg = getattr(fleet, "cfg", {}).get("serve", {})
+    configured = serve_cfg.get("agent_tools") or []
+    if isinstance(configured, str):
+        configured = [t.strip() for t in configured.split(",") if t.strip()]
+    allowed = set(configured)
+    root = serve_cfg.get("agent_tool_root") or (RUNTIME / "agent_work")
+    tool_defs = []
+    for tool in tools or []:
+        name = tool.get("function", {}).get("name") if isinstance(tool, dict) else None
+        if name:
+            name = TOOL_ALIASES.get(name, name)
+        if name in allowed:
+            tool_defs.append(tool)
+    tools = tool_defs or None
+
     print(f"== agent swarm: {len(member_names)} members working independently ==")
     
     results = {}
@@ -137,7 +174,8 @@ def run_agent_swarm(fleet, bb, problem, member_names, judge, messages=None, tool
     
     def run_one(name):
         text, history = run_agent_member(fleet, name, messages, tools,
-                                         timeout=member_timeout or 300)
+                                         timeout=member_timeout or 300,
+                                         allowed=allowed, root=root)
         return name, text, history
     
     with ThreadPoolExecutor(max_workers=len(member_names)) as ex:

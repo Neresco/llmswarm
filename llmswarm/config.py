@@ -7,6 +7,7 @@ from .fleet import Member
 
 
 VALID_ROLES = {"planner", "worker", "critic", "synth", "any", "judge"}
+ALLOWED_AGENT_TOOLS = {"read", "bash", "ls", "write", "grep"}
 
 # Curated fallback for the text-model picker. The live roster is available at
 # /api/v2/status/models?type=text&model_state=all; the unfiltered status call is
@@ -102,6 +103,18 @@ def validate_config(cfg):
     if mode not in ("ensemble", "swarm", "solo", "agent"):
         issues.append(f"ERROR: Invalid serve mode: {mode}")
 
+    agent_tools = serve.get("agent_tools", [])
+    if isinstance(agent_tools, str):
+        agent_tools = [t.strip() for t in agent_tools.split(",") if t.strip()]
+    if agent_tools is not None:
+        if not isinstance(agent_tools, list):
+            issues.append("WARNING: serve.agent_tools must be a list")
+        else:
+            for tool in agent_tools:
+                if tool not in ALLOWED_AGENT_TOOLS:
+                    issues.append(f"WARNING: Unknown agent tool: {tool} "
+                                  f"(valid: {sorted(ALLOWED_AGENT_TOOLS)})")
+
     hcfg = cfg.get("horde", {})
     context_fit = hcfg.get("context_fit")
     if context_fit is not None and context_fit not in ("ignore", "reject", "grow"):
@@ -161,7 +174,7 @@ def serialize_toml(cfg, members_rows):
     scfg = cfg.get("serve", {})
     hcfg = cfg.get("horde", {})
     lines.append("[serve]")
-    lines.append("host = " + toml_str(scfg.get("host", "0.0.0.0")))
+    lines.append("host = " + toml_str(scfg.get("host", "127.0.0.1")))
     lines.append("port = %d" % scfg.get("port", 5100))
     lines.append("mode = " + toml_str(scfg.get("mode", "ensemble")))
     lines.append("reasoning = " + toml_str(scfg.get("reasoning", "off")))
@@ -176,6 +189,12 @@ def serialize_toml(cfg, members_rows):
         lines.append("judge = " + toml_str(scfg["judge"]))
     if scfg.get("judge_prompt"):
         lines.append("judge_prompt = " + toml_str(scfg["judge_prompt"]))
+    if scfg.get("api_token"):
+        lines.append("api_token = " + toml_str(scfg["api_token"]))
+    if scfg.get("agent_tools") is not None:
+        lines.append("agent_tools = " + toml_str(scfg["agent_tools"]))
+    if scfg.get("agent_tool_root"):
+        lines.append("agent_tool_root = " + toml_str(scfg["agent_tool_root"]))
     if hcfg:
         lines.append("")
         lines.append("[horde]")

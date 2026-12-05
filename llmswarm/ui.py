@@ -134,7 +134,7 @@ async function loadCfg(){
     jSel.appendChild(o);
   });
   jSel.value=(cfg.serve.judge && cfg.members.some(m=>m.name===cfg.serve.judge))
-    ? cfg.serve.judge : cfg.members[cfg.members.length-1].name;
+    ? cfg.serve.judge : (cfg.members.length ? cfg.members[cfg.members.length-1].name : '');
   document.getElementById('mode').value=cfg.serve.mode;
   updateModeHelp();
   document.getElementById('jprompt').value=cfg.serve.judge_prompt||'';
@@ -330,16 +330,33 @@ function showDetails(){
   if(div.style.display==='none'){
     div.style.display='block';
     fetch('/api/last_details').then(r=>r.json()).then(d=>{
-      if(!d.members){content.innerHTML='<em>No details available</em>';return;}
-      let html='<h4>Member Outputs (request: '+d.request_id+')</h4>';
-      for(const [name, text] of Object.entries(d.members)){
-        html+='<div style="margin:10px 0;padding:10px;background:#222;border-radius:4px">';
-        html+='<strong>'+name+':</strong> '+text.slice(0,500)+'...';
-        html+='</div>';
+      content.replaceChildren();
+      if(!d.members){
+        const em=document.createElement('em'); em.textContent='No details available';
+        content.appendChild(em); return;
       }
-      html+='<h4>Judge Output:</h4><div style="padding:10px;background:#333;border-radius:4px">'+d.final+'</div>';
-      content.innerHTML=html;
-    }).catch(e=>{content.innerHTML='<em>Error: '+e+'</em>';});
+      const h=document.createElement('h4');
+      h.textContent='Member Outputs (request: '+(d.request_id||'')+')';
+      content.appendChild(h);
+      for(const [name, text] of Object.entries(d.members)){
+        const box=document.createElement('div');
+        box.style.cssText='margin:10px 0;padding:10px;background:#222;border-radius:4px';
+        const label=document.createElement('strong'); label.textContent=name+': ';
+        box.appendChild(label);
+        box.appendChild(document.createTextNode(String(text).slice(0,500)+'...'));
+        content.appendChild(box);
+      }
+      const jh=document.createElement('h4'); jh.textContent='Judge Output:';
+      content.appendChild(jh);
+      const jb=document.createElement('div');
+      jb.style.cssText='padding:10px;background:#333;border-radius:4px';
+      jb.textContent=d.final||'';
+      content.appendChild(jb);
+    }).catch(e=>{
+      content.replaceChildren();
+      const em=document.createElement('em'); em.textContent='Error: '+e;
+      content.appendChild(em);
+    });
   } else {
     div.style.display='none';
   }

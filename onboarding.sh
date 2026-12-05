@@ -64,7 +64,7 @@ toml_q() {  # toml_q <string> -> "quoted toml basic string"
 BIN="./llama.cpp/build/bin/llama-server"
 ENGINE="llama.cpp"
 BOOT_TIMEOUT=600
-SERVE_HOST="0.0.0.0"
+SERVE_HOST="127.0.0.1"
 SERVE_PORT=5100
 MODE="ensemble"
 JUDGE=""
@@ -96,7 +96,7 @@ d = tomllib.load(open(sys.argv[1], "rb"))
 l = d.get("llama", {}); s = d.get("serve", {})
 print(f"BIN={shlex.quote(l.get('server_bin','./llama.cpp/build/bin/llama-server'))}")
 print(f"BOOT_TIMEOUT={int(l.get('boot_timeout',600))}")
-print(f"SERVE_HOST={shlex.quote(s.get('host','0.0.0.0'))}")
+print(f"SERVE_HOST={shlex.quote(s.get('host','127.0.0.1'))}")
 print(f"SERVE_PORT={int(s.get('port',5100))}")
 print(f"MODE={shlex.quote(s.get('mode','ensemble'))}")
 print(f"JUDGE={shlex.quote(s.get('judge',''))}")

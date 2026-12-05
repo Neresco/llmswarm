@@ -16,6 +16,7 @@ sys.path.insert(0, str(HERE))
 # Import the package (implementation now lives in the llmswarm/ package).
 # `client` holds the mutable per-member metrics state the tests assert on.
 import llmswarm as swarm
+from llmswarm import agent as agent_mod
 from llmswarm import cli as cli_mod
 from llmswarm import client
 from llmswarm import server as server_mod
@@ -599,6 +600,71 @@ def test_cli_agent_mode_assigns_judge():
     print("\u2713 test_cli_agent_mode_assigns_judge passed")
 
 
+def test_public_config_redacts_secrets():
+    """/api/config view hides keys but keeps presence flags and other values."""
+    class F:
+        order = []
+    cfg = {"serve": {"api_token": "tok", "mode": "ensemble"},
+           "horde": {"api_key": "key", "cluster": "http://c"}}
+    pub = server_mod._public_config(cfg, F())
+    assert pub["serve"]["api_token"] == "***"
+    assert pub["serve"]["has_api_token"] is True
+    assert pub["horde"]["api_key"] == "***"
+    assert pub["horde"]["has_api_key"] is True
+    assert pub["horde"]["cluster"] == "http://c"
+    assert cfg["horde"]["api_key"] == "key"
+    print("\u2713 test_public_config_redacts_secrets passed")
+
+
+def test_remote_api_requires_token():
+    """Loopback is trusted; remote /v1/* needs a matching bearer token."""
+    open_cfg = {"serve": {}}
+    token_cfg = {"serve": {"api_token": "secret"}}
+    assert server_mod._remote_authorized("127.0.0.1", {}, open_cfg) is True
+    assert server_mod._remote_authorized("192.168.1.20", {}, open_cfg) is False
+    assert server_mod._remote_authorized(
+        "192.168.1.20", {"Authorization": "Bearer secret"}, token_cfg) is True
+    assert server_mod._remote_authorized(
+        "192.168.1.20", {"X-API-Key": "secret"}, token_cfg) is True
+    assert server_mod._remote_authorized(
+        "192.168.1.20", {"Authorization": "Bearer wrong"}, token_cfg) is False
+    print("\u2713 test_remote_api_requires_token passed")
+
+
+def test_execute_tool_scoped():
+    """Agent tools are opt-in, shell-free, and confined to their root."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        out = agent_mod.execute_tool(
+            "write", {"path": "notes/a.txt", "content": "hello"},
+            root=root, allowed={"write", "read"})
+        assert "Written" in out
+        assert agent_mod.execute_tool(
+            "read", {"path": "notes/a.txt"},
+            root=root, allowed={"read"}) == "hello"
+        blocked = agent_mod.execute_tool(
+            "read", {"path": "../outside"}, root=root, allowed={"read"})
+        assert "outside agent tool root" in blocked
+        denied = agent_mod.execute_tool(
+            "bash", {"command": "echo hi"}, root=root, allowed={"read"})
+        assert "not allowed" in denied
+        ok = agent_mod.execute_tool(
+            "bash", {"command": "printf hi"}, root=root, allowed={"bash"})
+        assert ok.strip() == "hi"
+    print("\u2713 test_execute_tool_scoped passed")
+
+
+def test_show_details_uses_text_content():
+    """Model output in showDetails is inserted as text, never HTML."""
+    src = (HERE / "llmswarm" / "ui.py").read_text()
+    start = src.index("function showDetails(){")
+    segment = src[start:start + 2200]
+    assert "innerHTML" not in segment
+    assert "textContent" in segment
+    assert "replaceChildren" in segment
+    print("\u2713 test_show_details_uses_text_content passed")
+
+
 if __name__ == "__main__":
     print("Running LLMSwarm tests...\n")
     
@@ -624,5 +690,9 @@ if __name__ == "__main__":
     test_save_boot_fields_preserved()
     test_chat_preserves_http_error_for_horde_retry()
     test_cli_agent_mode_assigns_judge()
+    test_public_config_redacts_secrets()
+    test_remote_api_requires_token()
+    test_execute_tool_scoped()
+    test_show_details_uses_text_content()
     
     print("\n✓ All tests passed!")
