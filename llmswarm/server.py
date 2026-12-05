@@ -16,7 +16,8 @@ from .client import (CLIENT_AGENT, PASS_PARAMS, chat_with_tools,
                      log_request_end, log_request_start, msg_text, set_request_id,
                      set_request_reasoning, set_serve_reasoning, _health_cache,
                      _member_latencies)
-from .config import load_config, members_public, norm_members, serialize_toml
+from .config import (atomic_write, load_config, members_public, norm_members,
+                     serialize_toml)
 from .fleet import HERE, Fleet, _alive
 from .swarm import JUDGE_CHAT_SYSTEM, run_ensemble_chat, run_solo, run_swarm
 from .ui import UI_HTML
@@ -757,7 +758,7 @@ def make_handler(state):
                     r["enabled"] = new
             text = serialize_toml(state["cfg"], rows)
             try:
-                open(state["toml_path"], "w").write(text)
+                atomic_write(state["toml_path"], text)
                 cfg2, members2, order2 = load_config(state["toml_path"])
                 fleet2 = Fleet(cfg2, members2, order2)
                 fleet2.pidfile = fleet.pidfile
@@ -795,7 +796,7 @@ def make_handler(state):
                 new_cfg["horde"] = {**old_horde, **hcfg_in}
             toml_text = serialize_toml(new_cfg, new_members)
             try:
-                open(state["toml_path"], "w").write(toml_text)
+                atomic_write(state["toml_path"], toml_text)
                 cfg2, members2, order2 = load_config(state["toml_path"])
                 fleet2 = Fleet(cfg2, members2, order2)
                 if needs_restart:

@@ -719,6 +719,87 @@ def test_horde_text_generate_cancel_on_fault():
     print("\u2713 test_horde_text_generate_cancel_on_fault passed")
 
 
+def test_validate_config_singular_role_and_alt_judge():
+    """Runtime role and horde alt_judge are validated against real fields."""
+    issues = swarm.validate_config({"member": [{"name": "a", "role": "bogus"}],
+                                    "serve": {}})
+    assert any("role" in i for i in issues)
+    issues = swarm.validate_config({"member": [{"name": "a"}], "serve": {},
+                                    "horde": {"alt_judge": "missing"}})
+    assert any(i.startswith("ERROR") and "alt_judge" in i for i in issues)
+    issues = swarm.validate_config({"member": [{"name": "a"}], "serve": {},
+                                    "horde": {"alt_judge": "a"}})
+    assert not any("alt_judge" in i for i in issues)
+    print("\u2713 test_validate_config_singular_role_and_alt_judge passed")
+
+
+def test_load_config_rejects_errors():
+    """A config with ERROR issues is refused instead of silently loaded."""
+    fd, path = tempfile.mkstemp(suffix=".toml")
+    os.close(fd)
+    try:
+        open(path, "w").write('[serve]\nmode = "bogus"\n[[member]]\nname = "a"\n')
+        try:
+            swarm.load_config(path)
+        except ValueError as e:
+            assert "Invalid serve mode" in str(e)
+        else:
+            raise AssertionError("expected ValueError")
+    finally:
+        os.unlink(path)
+    print("\u2713 test_load_config_rejects_errors passed")
+
+
+def test_serialize_toml_preserves_unknown_keys():
+    """Unknown TOML keys survive a UI save/reload roundtrip."""
+    cfg = {
+        "llama": {"server_bin": "/bin/true", "future_llama": 7},
+        "blackboard": {"path": "x.db", "retention_days": 0,
+                       "future_bb": "keep"},
+        "serve": {"host": "127.0.0.1", "mode": "ensemble",
+                   "request_timeout": 42, "future_serve": True},
+        "horde": {"cluster": "http://c", "future_horde": "keep"},
+        "member": [{"name": "m", "url": "http://x",
+                     "future_member": "keep"}],
+    }
+    text = swarm.serialize_toml(cfg, cfg["member"])
+    fd, path = tempfile.mkstemp(suffix=".toml")
+    os.close(fd)
+    try:
+        open(path, "w").write(text)
+        loaded, _, _ = swarm.load_config(path)
+        assert loaded["llama"]["future_llama"] == 7
+        assert loaded["blackboard"]["future_bb"] == "keep"
+        assert loaded["serve"]["request_timeout"] == 42
+        assert loaded["serve"]["future_serve"] is True
+        assert loaded["horde"]["future_horde"] == "keep"
+        assert loaded["member"][0]["future_member"] == "keep"
+    finally:
+        os.unlink(path)
+    print("\u2713 test_serialize_toml_preserves_unknown_keys passed")
+
+
+def test_atomic_write():
+    """Config writes are atomic and leave no temp files behind."""
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "swarm.toml"
+        swarm.atomic_write(path, "a = 1\n")
+        assert path.read_text() == "a = 1\n"
+        swarm.atomic_write(path, "a = 2\n")
+        assert path.read_text() == "a = 2\n"
+        assert not list(Path(d).glob("*.tmp"))
+    print("\u2713 test_atomic_write passed")
+
+
+def test_onboarding_horde_keys():
+    """Onboarding preserves the newer Horde and serve security keys."""
+    src = (HERE / "onboarding.sh").read_text()
+    for key in ("HORDE_CONTEXT_FIT", "HORDE_PRIORITY", "HORDE_NSFW",
+                "HORDE_REQUIRE_UPFRONT_KUDOS", "api_token", "agent_tools"):
+        assert key in src
+    print("\u2713 test_onboarding_horde_keys passed")
+
+
 if __name__ == "__main__":
     print("Running LLMSwarm tests...\n")
     
@@ -751,5 +832,10 @@ if __name__ == "__main__":
     test_deadline_helpers_clamp_to_remaining()
     test_horde_stats_exposes_counters()
     test_horde_text_generate_cancel_on_fault()
+    test_validate_config_singular_role_and_alt_judge()
+    test_load_config_rejects_errors()
+    test_serialize_toml_preserves_unknown_keys()
+    test_atomic_write()
+    test_onboarding_horde_keys()
     
     print("\n✓ All tests passed!")

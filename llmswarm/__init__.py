@@ -14,8 +14,8 @@ from .client import (chat, chat_stream, chat_with_tools, chat_with_retry,
                      completion_messages, healthy_members, log_member_call,
                      msg_text, raw_complete, reasoning_fields,
                      set_request_reasoning, set_serve_reasoning)
-from .config import (load_config, members_public, norm_members, serialize_toml,
-                     toml_str, validate_config)
+from .config import (atomic_write, load_config, members_public, norm_members,
+                     serialize_toml, toml_str, validate_config)
 from .fleet import HERE, RUNTIME, RUNTIME_DIR, Fleet, Member, _alive
 from .swarm import (parse_subtasks, run_ensemble, run_ensemble_chat, run_solo,
                     run_swarm)
@@ -30,8 +30,8 @@ __all__ = [
     "completion_messages", "healthy_members", "log_member_call", "msg_text",
     "raw_complete", "reasoning_fields", "set_request_reasoning",
     "set_serve_reasoning",
-    "load_config", "members_public", "norm_members", "serialize_toml",
-    "toml_str", "validate_config",
+    "atomic_write", "load_config", "members_public", "norm_members",
+    "serialize_toml", "toml_str", "validate_config",
     "HERE", "RUNTIME", "RUNTIME_DIR", "Fleet", "Member", "_alive",
     "parse_subtasks", "run_ensemble", "run_ensemble_chat", "run_solo",
     "run_swarm", "run_agent_swarm",

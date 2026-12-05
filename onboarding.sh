@@ -60,6 +60,19 @@ toml_q() {  # toml_q <string> -> "quoted toml basic string"
     printf '"%s"' "$s"
 }
 
+toml_array() {  # toml_array <comma-separated> -> TOML string array
+    local first=1 x
+    printf '['
+    IFS=',' read -ra items <<< "$1"
+    for x in "${items[@]}"; do
+        [ -z "$x" ] && continue
+        [ $first -eq 1 ] || printf ', '
+        printf '%s' "$(toml_q "$x")"
+        first=0
+    done
+    printf ']'
+}
+
 # ---------- defaults (overridden by existing toml below) ----------
 BIN="./llama.cpp/build/bin/llama-server"
 ENGINE="llama.cpp"
@@ -69,6 +82,9 @@ SERVE_PORT=5100
 MODE="ensemble"
 JUDGE=""
 JUDGE_PROMPT=""
+API_TOKEN=""
+AGENT_TOOLS=""
+AGENT_TOOL_ROOT=".swarm/agent_work"
 GPU_ENV="HIP_VISIBLE_DEVICES"
 # horde defaults (overridden by existing toml below)
 HORDE_ENABLED="n"
@@ -84,12 +100,17 @@ HORDE_JOB_TIMEOUT=120
 HORDE_JUDGE_RESERVE=30
 HORDE_ALT_JUDGE=""
 HORDE_POP_MODELS="named"
+HORDE_CONTEXT_FIT="ignore"
+HORDE_PRIORITY="relaxed"
+HORDE_NSFW="y"
+HORDE_REQUIRE_UPFRONT_KUDOS="n"
 HORDE_QUIET="y"
 declare -a M=()   # member records: kind|name|model|port|ctx|temp|role|device|rpc|host
 
 if [ -f "$TOML" ]; then
     echo "== existing $TOML: its values become defaults (kept in $TOML.bak) =="
     cp "$TOML" "$TOML.bak"
+    chmod 600 "$TOML.bak"
     eval "$(python3 - "$TOML" <<'PY'
 import sys, tomllib, shlex
 d = tomllib.load(open(sys.argv[1], "rb"))
@@ -101,6 +122,9 @@ print(f"SERVE_PORT={int(s.get('port',5100))}")
 print(f"MODE={shlex.quote(s.get('mode','ensemble'))}")
 print(f"JUDGE={shlex.quote(s.get('judge',''))}")
 print(f"JUDGE_PROMPT={shlex.quote(s.get('judge_prompt',''))}")
+print(f"API_TOKEN={shlex.quote(s.get('api_token',''))}")
+print(f"AGENT_TOOLS={shlex.quote(','.join(s.get('agent_tools',[]) or []))}")
+print(f"AGENT_TOOL_ROOT={shlex.quote(s.get('agent_tool_root','.swarm/agent_work'))}")
 print(f"SERVE_MEMBER_TIMEOUT={float(s.get('member_timeout',300)):.0f}")
 bb = d.get("blackboard", {})
 print(f"BB_RETENTION_DAYS={float(bb.get('retention_days',0) or 0):g}")
@@ -118,6 +142,10 @@ print(f"HORDE_JOB_TIMEOUT={int(h.get('job_timeout',120))}")
 print(f"HORDE_JUDGE_RESERVE={int(h.get('judge_reserve',30))}")
 print(f"HORDE_ALT_JUDGE={shlex.quote(h.get('alt_judge',''))}")
 print(f"HORDE_POP_MODELS={shlex.quote(h.get('pop_models','named'))}")
+print(f"HORDE_CONTEXT_FIT={shlex.quote(h.get('context_fit','ignore'))}")
+print(f"HORDE_PRIORITY={shlex.quote(h.get('priority','relaxed'))}")
+print(f"HORDE_NSFW={'y' if h.get('nsfw',True) else 'n'}")
+print(f"HORDE_REQUIRE_UPFRONT_KUDOS={'y' if h.get('require_upfront_kudos',False) else 'n'}")
 print(f"HORDE_QUIET={'y' if h.get('quiet',True) else 'n'}")
 print("M=(")
 for m in d.get("member", []):
@@ -189,6 +217,9 @@ if [ "$HORDE_ENABLED" = y ]; then
     HORDE_JUDGE_RESERVE=$(ask "judge reserve seconds" "$HORDE_JUDGE_RESERVE")
     HORDE_ALT_JUDGE=$(ask "alt judge member name (empty = none)" "$HORDE_ALT_JUDGE")
     HORDE_POP_MODELS=$(ask_choice "pop models [named|auto]" "$HORDE_POP_MODELS" named auto)
+    HORDE_CONTEXT_FIT=$(ask_choice "context_fit [ignore|reject|grow]" "$HORDE_CONTEXT_FIT" ignore reject grow)
+    HORDE_NSFW=$(ask_yn "declare NSFW capability" "$HORDE_NSFW")
+    HORDE_REQUIRE_UPFRONT_KUDOS=$(ask_yn "require upfront kudos from requesters" "$HORDE_REQUIRE_UPFRONT_KUDOS")
     HORDE_QUIET=$(ask_yn "quiet, suppress per-job chatter" "$HORDE_QUIET")
 fi
 
@@ -308,6 +339,9 @@ fi
     echo "mode = $(toml_q "$MODE")"
     [ -n "$JUDGE" ] && echo "judge = $(toml_q "$JUDGE")"
     [ -n "$JUDGE_PROMPT" ] && echo "judge_prompt = $(toml_q "$JUDGE_PROMPT")"
+    [ -n "$API_TOKEN" ] && echo "api_token = $(toml_q "$API_TOKEN")"
+    echo "agent_tools = $(toml_array "$AGENT_TOOLS")"
+    echo "agent_tool_root = $(toml_q "$AGENT_TOOL_ROOT")"
     echo "member_timeout = $SERVE_MEMBER_TIMEOUT"
     echo
     echo "[blackboard]"
@@ -327,6 +361,10 @@ fi
         echo "judge_reserve = $HORDE_JUDGE_RESERVE"
         echo "alt_judge = $(toml_q "$HORDE_ALT_JUDGE")"
         echo "pop_models = $(toml_q "$HORDE_POP_MODELS")"
+        echo "context_fit = $(toml_q "$HORDE_CONTEXT_FIT")"
+        echo "priority = $(toml_q "$HORDE_PRIORITY")"
+        echo "nsfw = $([ "$HORDE_NSFW" = y ] && echo true || echo false)"
+        echo "require_upfront_kudos = $([ "$HORDE_REQUIRE_UPFRONT_KUDOS" = y ] && echo true || echo false)"
         echo "quiet = $([ "$HORDE_QUIET" = y ] && echo true || echo false)"
     fi
 } > "$TOML.new"
@@ -374,6 +412,7 @@ done
 # validate before swapping in
 if python3 -c "import tomllib,sys; tomllib.load(open('$TOML.new','rb'))" 2>/dev/null; then
     mv "$TOML.new" "$TOML"
+    chmod 600 "$TOML"
     echo
     echo "== $TOML written =="
 else

@@ -1,13 +1,34 @@
 """Config: load, validate and serialize swarm.toml."""
 import json
+import os
 import sys
+import tempfile
 import tomllib
+from pathlib import Path
 
 from .fleet import Member
 
 
 VALID_ROLES = {"planner", "worker", "critic", "synth", "any", "judge"}
+MEMBER_ROLES = {"worker", "judge", "alt_judge", "planner"}
 ALLOWED_AGENT_TOOLS = {"read", "bash", "ls", "write", "grep"}
+
+LLAMA_KEYS = {"server_bin", "boot_timeout"}
+BLACKBOARD_KEYS = {"path", "retention_days"}
+SERVE_KEYS = {"host", "port", "mode", "reasoning", "spread_roles",
+              "swarm_planner", "swarm_critic", "swarm_synth",
+              "member_timeout", "judge", "judge_prompt",
+              "api_token", "agent_tools", "agent_tool_root"}
+HORDE_KEYS = ("cluster", "api_key", "name_prefix", "worker_id",
+              "poll_interval", "max_length", "max_context_length",
+              "concurrency", "job_timeout", "judge_reserve",
+              "alt_judge", "priority", "pop_models", "context_fit",
+              "nsfw", "require_upfront_kudos", "quiet")
+MEMBER_KEYS = {"name", "url", "model", "port", "ctx", "host", "engine",
+               "device", "rpc", "remote_bin", "ssh", "flags", "env",
+               "temperature", "enabled", "reasoning", "reasoning_style",
+               "role", "system_prompt", "system_prompt_enabled",
+               "horde_type", "horde_model"}
 
 # Curated fallback for the text-model picker. The live roster is available at
 # /api/v2/status/models?type=text&model_state=all; the unfiltered status call is
@@ -55,18 +76,21 @@ def validate_config(cfg):
         if url and en:
             issues.append(f"INFO: {name} - {url}")
         
-        # Validate roles
-        roles = m.get("roles", ["any"])
-        if isinstance(roles, str):
-            roles = [r.strip() for r in roles.split(",")]
-        for r in roles:
-            if r not in VALID_ROLES:
-                issues.append(f"WARNING: Member {name} has invalid role: {r} (valid: {VALID_ROLES})")
-        
+        # Runtime uses singular `role`; legacy plural `roles` is ignored.
+        if "roles" in m:
+            issues.append(f"WARNING: Member {name} uses legacy 'roles'; use 'role'")
+        role = m.get("role", "worker")
+        if role not in MEMBER_ROLES:
+            issues.append(f"WARNING: Member {name} has invalid role: {role} "
+                          f"(valid: {sorted(MEMBER_ROLES)})")
+
         # Validate ctx
-        ctx = m.get("ctx", 8192)
-        if ctx < 512:
-            issues.append(f"WARNING: Member {name} has very small ctx ({ctx})")
+        try:
+            ctx = int(m.get("ctx", 8192))
+            if ctx < 512:
+                issues.append(f"WARNING: Member {name} has very small ctx ({ctx})")
+        except (TypeError, ValueError):
+            issues.append(f"WARNING: Member {name} ctx must be a number")
         
         # Validate temperature
         temp = m.get("temperature")
@@ -103,6 +127,11 @@ def validate_config(cfg):
     if mode not in ("ensemble", "swarm", "solo", "agent"):
         issues.append(f"ERROR: Invalid serve mode: {mode}")
 
+    hcfg = cfg.get("horde", {})
+    alt_judge = hcfg.get("alt_judge")
+    if alt_judge and alt_judge not in seen_names:
+        issues.append(f"ERROR: Horde alt_judge '{alt_judge}' not found in members")
+
     agent_tools = serve.get("agent_tools", [])
     if isinstance(agent_tools, str):
         agent_tools = [t.strip() for t in agent_tools.split(",") if t.strip()]
@@ -115,11 +144,27 @@ def validate_config(cfg):
                     issues.append(f"WARNING: Unknown agent tool: {tool} "
                                   f"(valid: {sorted(ALLOWED_AGENT_TOOLS)})")
 
-    hcfg = cfg.get("horde", {})
     context_fit = hcfg.get("context_fit")
     if context_fit is not None and context_fit not in ("ignore", "reject", "grow"):
         issues.append(f"WARNING: Invalid horde context_fit: {context_fit} "
                       f"(valid: ignore, reject, grow)")
+    for key in ("nsfw", "require_upfront_kudos", "quiet"):
+        value = hcfg.get(key)
+        if value is not None and not isinstance(value, bool):
+            issues.append(f"WARNING: horde.{key} must be a boolean")
+    for key, default, minimum in (("poll_interval", 3.0, 0),
+                                  ("max_length", 1024, 1),
+                                  ("max_context_length", 8192, 512),
+                                  ("concurrency", 0, 0),
+                                  ("job_timeout", 120, 1),
+                                  ("judge_reserve", 30, 0)):
+        value = hcfg.get(key, default)
+        try:
+            value = float(value)
+            if value < minimum:
+                issues.append(f"WARNING: horde.{key} must be >= {minimum}")
+        except (TypeError, ValueError):
+            issues.append(f"WARNING: horde.{key} must be a number")
 
     # Validate blackboard
     bb = cfg.get("blackboard", {})
@@ -137,10 +182,10 @@ def load_config(path):
     # Validate config
     issues = validate_config(cfg)
     for issue in issues:
-        if issue.startswith("ERROR"):
-            print(f"[config] {issue}", file=sys.stderr)
-        else:
-            print(f"[config] {issue}", file=sys.stderr)
+        print(f"[config] {issue}", file=sys.stderr)
+    errors = [issue for issue in issues if issue.startswith("ERROR")]
+    if errors:
+        raise ValueError("; ".join(errors))
     
     server_bin = cfg.get("llama", {}).get(
         "server_bin", "~/llama.cpp/build/bin/llama-server"
@@ -160,16 +205,54 @@ def toml_str(s):
     return json.dumps(s)
 
 
+def _toml_value(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return toml_str(value)
+
+
+def _emit_unknown(lines, section, known):
+    """Preserve keys a future version added but this serializer does not know."""
+    for key, value in (section or {}).items():
+        if key in known or value is None:
+            continue
+        lines.append(f"{key} = {_toml_value(value)}")
+
+
+def atomic_write(path, text):
+    """Write config via tempfile + fsync + rename so saves cannot truncate it."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(target.parent),
+                               prefix=target.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def serialize_toml(cfg, members_rows):
     lines = ["[llama]"]
     llama = cfg.get("llama", {})
     lines.append("server_bin = " + toml_str(llama.get("server_bin", "")))
     lines.append("boot_timeout = %d" % llama.get("boot_timeout", 600))
+    _emit_unknown(lines, llama, LLAMA_KEYS)
     lines.append("")
     lines.append("[blackboard]")
     bbcfg = cfg.get("blackboard", {})
     lines.append('path = "%s"' % bbcfg.get("path", ".swarm/blackboard.sqlite"))
     lines.append('retention_days = %s' % float(bbcfg.get("retention_days", 0) or 0))
+    _emit_unknown(lines, bbcfg, BLACKBOARD_KEYS)
     lines.append("")
     scfg = cfg.get("serve", {})
     hcfg = cfg.get("horde", {})
@@ -195,21 +278,15 @@ def serialize_toml(cfg, members_rows):
         lines.append("agent_tools = " + toml_str(scfg["agent_tools"]))
     if scfg.get("agent_tool_root"):
         lines.append("agent_tool_root = " + toml_str(scfg["agent_tool_root"]))
+    _emit_unknown(lines, scfg, SERVE_KEYS)
     if hcfg:
         lines.append("")
         lines.append("[horde]")
-        for k in ("cluster", "api_key", "name_prefix", "worker_id", "poll_interval",
-                  "max_length", "max_context_length", "concurrency",
-                  "job_timeout", "judge_reserve", "alt_judge", "priority",
-                  "pop_models", "context_fit", "nsfw",
-                  "require_upfront_kudos", "quiet"):
+        for k in HORDE_KEYS:
             if hcfg.get(k) is None:
                 continue
-            v = hcfg[k]
-            if isinstance(v, bool):
-                lines.append(f"{k} = " + ("true" if v else "false"))
-            else:
-                lines.append(f"{k} = " + (toml_str(v) if isinstance(v, str) else str(v)))
+            lines.append(f"{k} = {_toml_value(hcfg[k])}")
+        _emit_unknown(lines, hcfg, set(HORDE_KEYS))
     for m in members_rows:
         lines.append("")
         lines.append("[[member]]")
@@ -243,6 +320,7 @@ def serialize_toml(cfg, members_rows):
             lines.append("horde_type = " + toml_str(m["horde_type"]))
         if m.get("horde_model"):
             lines.append("horde_model = " + toml_str(m["horde_model"]))
+        _emit_unknown(lines, m, MEMBER_KEYS)
     return "\n".join(lines) + "\n"
 
 
