@@ -274,6 +274,10 @@ class _FakeResp:
         return self._b
 
 
+def _req_header(req, name):
+    return {k.lower(): v for k, v in req.header_items()}.get(name.lower())
+
+
 def test_member_horde_fields():
     """Horde members carry horde_type/horde_model, are not launched, no base."""
     m = swarm.Member({"name": "h1", "horde_type": "text", "horde_model": "Llama-3.1-8B"}, "/bin/true")
@@ -298,13 +302,31 @@ def test_config_horde_roundtrip():
     normed = swarm.norm_members(rows)
     assert normed[0]["horde_type"] == "text"
     assert normed[0]["horde_model"] == "Llama-3.1-8B"
-    # serialize includes horde fields
-    toml = swarm.serialize_toml({"llama": {}, "serve": {}, "member": normed}, normed)
+    cfg = {"llama": {}, "serve": {}, "member": normed,
+           "horde": {"context_fit": "grow", "nsfw": False,
+                     "require_upfront_kudos": True, "quiet": False}}
+    toml = swarm.serialize_toml(cfg, normed)
     assert 'horde_type = "text"' in toml
     assert 'horde_model = "Llama-3.1-8B"' in toml
-    # validation flags an invalid horde_type
+    assert 'context_fit = "grow"' in toml
+    assert "nsfw = false" in toml
+    assert "require_upfront_kudos = true" in toml
+    fd, path = tempfile.mkstemp(suffix=".toml")
+    os.close(fd)
+    try:
+        open(path, "w").write(toml)
+        loaded, _, _ = swarm.load_config(path)
+        assert loaded["horde"]["context_fit"] == "grow"
+        assert loaded["horde"]["nsfw"] is False
+        assert loaded["horde"]["require_upfront_kudos"] is True
+        assert loaded["horde"]["quiet"] is False
+    finally:
+        os.unlink(path)
     issues = swarm.validate_config({"member": [{"name": "x", "horde_type": "bogus"}], "serve": {}})
     assert any("horde_type" in i for i in issues)
+    issues = swarm.validate_config({"member": rows, "serve": {},
+                                    "horde": {"context_fit": "bogus"}})
+    assert any("context_fit" in i for i in issues)
     print("\u2713 test_config_horde_roundtrip passed")
 
 
@@ -352,12 +374,13 @@ def test_messages_to_prompt():
 
 
 def test_horde_text_generate():
-    """horde submit + poll loop returns the generation text (mocked urllib)."""
-    calls = {"n": 0}
+    """horde submit + poll loop sends the current request contract."""
+    calls = {"n": 0, "requests": []}
     def fake_urlopen(req, timeout=30):
+        calls["requests"].append(req)
         url = req.full_url
         if url.endswith("/async"):
-            return _FakeResp({"id": "job1", "kudos": 1.0})
+            return _FakeResp({"id": "job1", "kudos": 3.0})
         if "/status/job1" in url:
             calls["n"] += 1
             if calls["n"] < 3:  # first two polls: still queued
@@ -369,12 +392,95 @@ def test_horde_text_generate():
     try:
         out = client.horde_text_generate("http://cluster", "key", "Llama-3.1-8B",
                                          "prompt here", max_length=100,
-                                         timeout=5, poll_interval=0.01)
+                                         timeout=5, poll_interval=0.01,
+                                         max_context_length=4096,
+                                         context_fit="grow")
         assert out == "hello from horde"
         assert calls["n"] == 3
     finally:
         client.urllib.request.urlopen = orig
+    async_body = json.loads(calls["requests"][0].data.decode())
+    assert async_body["context_fit"] == "grow"
+    assert async_body["params"]["max_context_length"] == 4096
+    assert len(client.CLIENT_AGENT.split(":", 2)) == 3
+    for req in calls["requests"]:
+        assert _req_header(req, "Client-Agent") == client.CLIENT_AGENT
+    assert all(r.get_method() != "DELETE" for r in calls["requests"])
     print("\u2713 test_horde_text_generate passed")
+
+
+def test_horde_text_generate_cancel_on_timeout():
+    """A polling timeout cancels the job so the master can release it."""
+    requests = []
+    def fake_urlopen(req, timeout=30):
+        requests.append(req)
+        if req.full_url.endswith("/async"):
+            return _FakeResp({"id": "job-timeout"})
+        if "/status/job-timeout" in req.full_url:
+            return _FakeResp({"generations": []})
+        raise AssertionError("unexpected url " + req.full_url)
+    orig = client.urllib.request.urlopen
+    client.urllib.request.urlopen = fake_urlopen
+    try:
+        try:
+            client.horde_text_generate("http://cluster", "key", "M", "p",
+                                       timeout=0.01, poll_interval=0.001)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError("expected TimeoutError")
+    finally:
+        client.urllib.request.urlopen = orig
+    assert any(r.get_method() == "DELETE" and
+               r.full_url.endswith("/status/job-timeout") for r in requests)
+    print("\u2713 test_horde_text_generate_cancel_on_timeout passed")
+
+
+def test_horde_pop_contract():
+    """The worker declares a validated, prompt-only, multi-thread bridge."""
+    from llmswarm import horde as horde_mod
+    body = horde_mod._pop_body("worker", "Swarm_Test/m1", "named", 512,
+                               4096, 4,
+                               {"nsfw": False, "require_upfront_kudos": True})
+    assert body["name"] == "worker"
+    assert body["models"] == ["Swarm_Test/m1"]
+    assert body["max_context_length"] == 4096
+    assert body["bridge_agent"] == client.BRIDGE_AGENT
+    assert body["threads"] == 4
+    assert body["priority_usernames"] == []
+    assert body["nsfw"] is False
+    assert body["require_upfront_kudos"] is True
+    assert body["prompt_jobs"] is True
+    assert body["chat_jobs"] is False
+    print("\u2713 test_horde_pop_contract passed")
+
+
+def test_raw_complete_forwards_genkey():
+    """Horde-origin generations are marked as background work for koboldcpp."""
+    class M:
+        name = "m1"
+        base = "http://m1"
+        temperature = None
+        system_prompt = ""
+        system_prompt_enabled = False
+        def is_horde(self):
+            return False
+    class F:
+        members = {"m1": M()}
+    captured = {}
+    def fake_urlopen(req, timeout=None):
+        captured["body"] = json.loads(req.data.decode())
+        return _FakeResp({"choices": [{"text": "ok"}]})
+    orig = client.urllib.request.urlopen
+    client.urllib.request.urlopen = fake_urlopen
+    try:
+        out = client.raw_complete(F(), "m1", "p", max_length=10,
+                                  params={"genkey": "HORDEREQ_job1"})
+        assert out == "ok"
+    finally:
+        client.urllib.request.urlopen = orig
+    assert captured["body"]["genkey"] == "HORDEREQ_job1"
+    print("\u2713 test_raw_complete_forwards_genkey passed")
 
 
 def test_chat_routes_horde_member():
@@ -425,6 +531,9 @@ if __name__ == "__main__":
     test_save_horde_member_roundtrip()
     test_messages_to_prompt()
     test_horde_text_generate()
+    test_horde_text_generate_cancel_on_timeout()
+    test_horde_pop_contract()
+    test_raw_complete_forwards_genkey()
     test_chat_routes_horde_member()
     
     print("\n✓ All tests passed!")

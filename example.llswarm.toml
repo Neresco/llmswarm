@@ -34,6 +34,11 @@ worker_id = ""             # your worker name as registered on the horde
 poll_interval = 4.0        # seconds between job pops
 max_length = 1024          # generation length offered to the master
 max_context_length = 20480 # context offered to the master
+# ignore = trim overlong prompts (historical behaviour); reject = refuse them;
+# grow = raise the requested context and the kudos quote until the prompt fits.
+context_fit = "ignore"
+nsfw = true                # declare NSFW capability on pop
+require_upfront_kudos = false # only serve requests already covered by kudos
 concurrency = 0            # jobs processed in parallel (0/1 = one at a time)
 # Hard wall-clock budget per horde job (s). We submit (faulted if needed)
 # before this so the master never counts the job as dropped.

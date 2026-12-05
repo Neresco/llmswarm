@@ -14,6 +14,16 @@ PASS_PARAMS = ("temperature", "max_tokens", "top_p", "presence_penalty",
                "frequency_penalty", "stop", "seed", "tools", "tool_choice",
                "genkey")
 
+# AI Horde expects name:version:contact. The worker bridge names the
+# KoboldCpp-compatible backend llmswarm drives; chat jobs are not declared.
+CLIENT_AGENT = "llmswarm:1.0:https://github.com/Neresco/llmswarm"
+BRIDGE_AGENT = "KoboldCppEmbedWorker:2:https://github.com/LostRuins/koboldcpp"
+
+
+def _horde_headers(api_key):
+    return {"apikey": api_key, "User-Agent": "LLMSwarm/1.0",
+            "Client-Agent": CLIENT_AGENT, "Content-Type": "application/json"}
+
 
 # --- AI Horde text routing -------------------------------------------------
 # A horde member has no direct endpoint; it submits to the horde master
@@ -39,23 +49,28 @@ def _messages_to_prompt(messages):
 
 def horde_text_generate(cluster, api_key, model, prompt, max_length=2048,
                         temperature=0.7, min_p=None, priority="relaxed",
-                        timeout=120, poll_interval=2.0):
+                        timeout=120, poll_interval=2.0,
+                        max_context_length=2048, context_fit="ignore"):
     """Submit a text job to the horde master and poll until it is ready.
 
     AI Horde text API: POST /api/v2/generate/text/async returns an id, then
     GET /api/v2/generate/text/status/{id} is polled for the generation. The
-    status path is /status/ -- /check/ 404s.
+    status path is /status/ -- /check/ 404s. A timed-out job is cancelled with
+    DELETE on the same status path so it does not keep occupying a worker.
 
     priority: relaxed (free, standard) | immediate/instant (spend kudos for a
     faster queue position) | stall/slow/queue/undetermined (lower).
+    context_fit: ignore (trim, historical default) | reject | grow (charge for
+    the context the prompt actually needs).
     """
-    hdrs = {"apikey": api_key, "User-Agent": "LLMSwarm/1.0",
-            "Client-Agent": "llmswarm:1.0", "Content-Type": "application/json"}
+    hdrs = _horde_headers(api_key)
     params = {"models": [model], "max_length": int(max_length),
+              "max_context_length": int(max_context_length),
               "temperature": temperature}
     if min_p is not None:
         params["min_p"] = min_p
-    body = {"prompt": prompt, "params": params, "priority": priority}
+    body = {"prompt": prompt, "params": params, "priority": priority,
+            "context_fit": context_fit}
     req = urllib.request.Request(cluster + "/api/v2/generate/text/async",
                                  data=json.dumps(body).encode(), headers=hdrs,
                                  method="POST")
@@ -64,12 +79,11 @@ def horde_text_generate(cluster, api_key, model, prompt, max_length=2048,
     job_id = res.get("id")
     if not job_id:
         raise RuntimeError(f"horde async returned no id: {res}")
+    status_url = cluster + "/api/v2/generate/text/status/" + job_id
     t0 = time.time()
     while time.time() - t0 < timeout:
         time.sleep(poll_interval)
-        creq = urllib.request.Request(
-            cluster + "/api/v2/generate/text/status/" + job_id,
-            headers={"apikey": api_key, "User-Agent": "LLMSwarm/1.0"})
+        creq = urllib.request.Request(status_url, headers=hdrs)
         with urllib.request.urlopen(creq, timeout=30) as r:
             cres = json.loads(r.read())
         if cres.get("faulted"):
@@ -79,6 +93,13 @@ def horde_text_generate(cluster, api_key, model, prompt, max_length=2048,
             text = gens[0].get("text", "")
             if text.strip():
                 return text
+    try:
+        creq = urllib.request.Request(status_url, headers=hdrs, method="DELETE")
+        with urllib.request.urlopen(creq, timeout=30):
+            pass
+    except Exception as e:
+        print(f"[horde] could not cancel text job {job_id}: {e}",
+              file=sys.stderr)
     raise TimeoutError(f"horde text job {job_id} not ready within {timeout}s")
 
 
@@ -88,14 +109,19 @@ def _horde_call(fleet, name, m, prompt, max_length, temperature, min_p, timeout)
     if not cluster or not api_key:
         raise RuntimeError(
             f"horde member {name} needs [horde] cluster and api_key in swarm.toml")
-    priority = fleet.cfg.get("horde", {}).get("priority", "relaxed")
+    hcfg = fleet.cfg.get("horde", {})
+    priority = hcfg.get("priority", "relaxed")
+    context_fit = hcfg.get("context_fit", "ignore")
+    max_context_length = int(hcfg.get("max_context_length") or 2048)
     t0 = time.time()
     try:
         text = horde_text_generate(cluster, api_key, m.horde_model, prompt,
                                    max_length=max_length,
                                    temperature=(m.temperature if m.temperature is not None
                                                else temperature),
-                                   min_p=min_p, priority=priority, timeout=timeout)
+                                   min_p=min_p, priority=priority, timeout=timeout,
+                                   max_context_length=max_context_length,
+                                   context_fit=context_fit)
         log_member_call(name, time.time() - t0, True)
         return text
     except Exception:
@@ -302,7 +328,8 @@ def raw_complete(fleet, name, prompt, params=None, max_length=200, temperature=1
         body["min_p"] = min_p
     if params:
         for k in ("max_length", "min_p", "temperature", "top_p", "dynatemp_range",
-                  "dynatemp_exponent", "smoothing_factor", "stop", "seed", "tfs"):
+                  "dynatemp_exponent", "smoothing_factor", "stop", "seed", "tfs",
+                  "genkey"):
             v = params.get(k)
             if v is None:
                 continue

@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from .client import chat, raw_complete
+from .client import BRIDGE_AGENT, CLIENT_AGENT, chat, raw_complete
 from .server import _make_server
 
 
@@ -22,9 +22,38 @@ def _fmt_uptime(seconds):
     return f"{h:02d}:{m:02d}:{s:02d}"
 
 
+def _as_bool(value, default):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off")
+    return bool(value)
+
+
+def _pop_body(worker_id, model_name, pop_models, max_length, max_context,
+              concurrency, hcfg):
+    """Build the current text-pop declaration. llmswarm serves prompt jobs only."""
+    return {
+        "name": worker_id,
+        "models": [model_name] if pop_models == "named" else [],
+        "max_length": max_length,
+        "max_context_length": max_context,
+        "softprompts": [],
+        "bridge_agent": BRIDGE_AGENT,
+        "threads": concurrency,
+        "priority_usernames": [],
+        "nsfw": _as_bool(hcfg.get("nsfw"), True),
+        "require_upfront_kudos": _as_bool(
+            hcfg.get("require_upfront_kudos"), False),
+        "prompt_jobs": True,
+        "chat_jobs": False,
+    }
+
+
 def run_horde(state):
     """Worker mode: poll an external horde cluster, process jobs locally, submit back.
-    The endpoints stay; requests are marked HORDEREQ_<random> to distinguish them."""
+    The endpoints stay; horde-triggered requests are marked HORDEREQ_<job id>.
+    """
     import http.server
     import threading
     cfg = state["cfg"]
@@ -81,7 +110,7 @@ def run_horde(state):
           f"{scfg.get('host','0.0.0.0')}:{scfg.get('port',5100)})", file=sys.stderr)
     headers = {"apikey": api_key,
                "User-Agent": "LLMSwarm/1.0",
-               "Client-Agent": "llmswarm:1.0",
+               "Client-Agent": CLIENT_AGENT,
                "Content-Type": "application/json"}
 
     def api(method, path, body=None):
@@ -155,6 +184,10 @@ def run_horde(state):
         # job id so each job flushes only its own rows (concurrency-safe).
         bbh = state.get("bb_horde")
         job_tag = "horde:" + str(j.get("id"))
+        # KoboldCpp treats HORDEREQ_ as background traffic and does not let it
+        # refresh the local-usage idle timer. Mark every generation this job
+        # triggers, including judge calls.
+        genkey = "HORDEREQ_" + str(j.get("id") or "local")
         candidates = {}
         def flush_job():
             if bbh:
@@ -163,7 +196,8 @@ def run_horde(state):
             try:
                 # per-member timeout: leave judge_reserve for the merge step
                 rem = deadline - time.time() - judge_reserve
-                ans = raw_complete(state["fleet"], nm, prompt, params=payload,
+                ans = raw_complete(state["fleet"], nm, prompt,
+                                   params={**payload, "genkey": genkey},
                                    max_length=job_max_length, min_p=min_p,
                                    temperature=temp, timeout=max(10, int(rem)))
                 out = (ans or "").strip() or None
@@ -221,7 +255,8 @@ def run_horde(state):
                     break
                 try:
                     final = chat(state["fleet"], jm, judge_msgs,
-                                 temperature=0.4, timeout=rem)
+                                 temperature=0.4, timeout=rem,
+                                 params={"genkey": genkey})
                     judge_used = jm
                     break
                 except urllib.error.HTTPError as e:
@@ -359,13 +394,9 @@ def run_horde(state):
             time.sleep(1)
             continue
         try:
-            pop = api("POST", "/api/v2/generate/text/pop", {
-                "name": worker_id,
-                "models": [name] if pop_models == "named" else [],
-                "max_length": max_length,
-                "max_context_length": max_context,
-                "softprompts": [],
-                "bridge_agent": "llmswarm:1.0:local"})
+            pop = api("POST", "/api/v2/generate/text/pop", _pop_body(
+                worker_id, name, pop_models, max_length, max_context,
+                concurrency, hcfg))
         except Exception as e:
             punish()
             print(f"[horde] pop failed: {e}; waiting 10s", file=sys.stderr)

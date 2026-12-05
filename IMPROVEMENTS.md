@@ -426,6 +426,14 @@ Two runtime modes now:
   requests are marked `HORDEREQ_<random>` genkey. Stats visible via
   `/api/stats` + `/api/horde_stats`; `quiet` suppresses generated text.
 
-`[horde]` config section: `cluster`, `api_key`, `name`, `poll_interval`,
-`max_length`, `max_context_length`, `quiet`. `genkey` added to PASS_PARAMS.
-`set_and_start_horde.sh` launches `swarm.py horde`.
+`[horde]` config section: `cluster`, `api_key`, `name_prefix`, `worker_id`,
+`poll_interval`, `max_length`, `max_context_length`, `context_fit`, `nsfw`,
+`require_upfront_kudos`, `concurrency`, `job_timeout`, `judge_reserve`,
+`quiet`. `genkey` added to PASS_PARAMS. `set_and_start_horde.sh` launches
+`swarm.py horde`.
+
+The current pop declares `prompt_jobs=true`, `chat_jobs=false`, `threads` from
+`concurrency`, and the `KoboldCppEmbedWorker:2` bridge so validated-backend
+requests remain eligible. Requester-side jobs send `max_context_length` and
+`context_fit` and are cancelled on polling timeout; `kudos` in an async response
+is a quote, while `reward` from submit is the earned amount.

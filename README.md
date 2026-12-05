@@ -92,12 +92,30 @@ worker_id = "MyWorker"                # worker identity sent on pop/submit
 poll_interval = 3.0
 max_length = 1024
 max_context_length = 20480
+context_fit = "ignore"                # ignore | reject | grow when the prompt exceeds ctx
+nsfw = true                           # declare NSFW capability to the master
+require_upfront_kudos = false         # only take jobs whose requester has the kudos
 concurrency = 0                       # jobs processed in parallel (0/1 = one at a time)
 job_timeout = 120                     # hard wall-clock budget per job (s)
 judge_reserve = 30                    # seconds of that budget reserved for the judge merge
 alt_judge = ""                        # backup judge when the primary is busy/503
 quiet = true                          # suppress per-job chatter
 ```
+
+The worker declares `prompt_jobs = true` and `chat_jobs = false`: it accepts
+raw prompt jobs only; chat jobs stay with workers that implement the chat
+contract. The pop's `threads` comes from `concurrency`, and the bridge is
+declared as `KoboldCppEmbedWorker:2` because the members are KoboldCpp-compatible
+endpoints, keeping validated-backend requests eligible. Every generation this
+job triggers (members and judge) carries a `HORDEREQ_` genkey so KoboldCpp does
+not treat it as local interactive traffic.
+
+When llmswarm routes a member through the horde master, it sends
+`params.max_context_length` and top-level `context_fit`, and cancels a timed-out
+job with `DELETE /api/v2/generate/text/status/{id}`. `context_fit = "grow"`
+avoids silent prompt truncation but can raise the kudos quote; `"ignore"` keeps
+the historical truncating behaviour. The `kudos` field in an async response is
+the quote/hold, not kudos already earned.
 
 Judging is a ladder: primary `judge` -> `alt_judge` -> longest raw member
 answer. koboldcpp per-IP rate limits (HTTP 503 "sending requests too
@@ -121,7 +139,8 @@ plus koboldcpp sampling params). The worker sends the raw prompt to each
 enabled member's `/v1/completions` endpoint (not chat, which reasoning
 models return empty content for), then the judge merges the candidates into
 one final reply. Each job logs elapsed time, member count, generation
-length, and kudos earned.
+length, and kudos earned from the submit response's `reward` field (not the
+async response's `kudos` quote).
 
 ## Modes
 

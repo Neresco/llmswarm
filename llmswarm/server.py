@@ -10,9 +10,9 @@ import urllib.request
 import uuid
 
 from .agent import run_agent_swarm
-from .client import (PASS_PARAMS, chat_with_tools, completion_messages,
-                     get_request_id, healthy_members, log_request_end,
-                     log_request_start, msg_text, set_request_id,
+from .client import (CLIENT_AGENT, PASS_PARAMS, chat_with_tools,
+                     completion_messages, get_request_id, healthy_members,
+                     log_request_end, log_request_start, msg_text, set_request_id,
                      set_request_reasoning, set_serve_reasoning, _health_cache,
                      _member_latencies)
 from .config import load_config, members_public, norm_members, serialize_toml
@@ -231,7 +231,7 @@ def make_handler(state):
                         req = urllib.request.Request(
                             cluster + "/api/v2/status/models?type=text&model_state=all",
                             headers={"User-Agent": "LLMSwarm/1.0",
-                                      "Client-Agent": "llmswarm:1.0"})
+                                      "Client-Agent": CLIENT_AGENT})
                         with urllib.request.urlopen(req, timeout=20) as r:
                             data = json.loads(r.read())
                         if isinstance(data, list):

@@ -8,10 +8,9 @@ from .fleet import Member
 
 VALID_ROLES = {"planner", "worker", "critic", "synth", "any", "judge"}
 
-# Curated list of text models known to run on the public AI Horde. There is no
-# public text-model roster endpoint (the image status lists image-only), so the
-# browse UI offers this list plus a free-text field. Kept here so the server
-# endpoint and tests share one source of truth.
+# Curated fallback for the text-model picker. The live roster is available at
+# /api/v2/status/models?type=text&model_state=all; the unfiltered status call is
+# image-only. Kept here so the server endpoint and tests share a source of truth.
 KNOWN_TEXT_MODELS = [
     "Llama-3.1-8B", "Llama-3.1-70B", "Llama-3.1-405B",
     "Llama-3.3-70B", "Llama-3.3-70B-Instruct",
@@ -102,7 +101,13 @@ def validate_config(cfg):
     mode = serve.get("mode", "ensemble")
     if mode not in ("ensemble", "swarm", "solo", "agent"):
         issues.append(f"ERROR: Invalid serve mode: {mode}")
-    
+
+    hcfg = cfg.get("horde", {})
+    context_fit = hcfg.get("context_fit")
+    if context_fit is not None and context_fit not in ("ignore", "reject", "grow"):
+        issues.append(f"WARNING: Invalid horde context_fit: {context_fit} "
+                      f"(valid: ignore, reject, grow)")
+
     # Validate blackboard
     bb = cfg.get("blackboard", {})
     retention = bb.get("retention_days", 0)
@@ -176,12 +181,16 @@ def serialize_toml(cfg, members_rows):
         lines.append("[horde]")
         for k in ("cluster", "api_key", "name_prefix", "worker_id", "poll_interval",
                   "max_length", "max_context_length", "concurrency",
-                  "job_timeout", "judge_reserve", "alt_judge", "priority", "pop_models"):
-            if hcfg.get(k) is not None:
-                v = hcfg[k]
+                  "job_timeout", "judge_reserve", "alt_judge", "priority",
+                  "pop_models", "context_fit", "nsfw",
+                  "require_upfront_kudos", "quiet"):
+            if hcfg.get(k) is None:
+                continue
+            v = hcfg[k]
+            if isinstance(v, bool):
+                lines.append(f"{k} = " + ("true" if v else "false"))
+            else:
                 lines.append(f"{k} = " + (toml_str(v) if isinstance(v, str) else str(v)))
-        if hcfg.get("quiet") is not None:
-            lines.append("quiet = " + ("true" if hcfg.get("quiet") else "false"))
     for m in members_rows:
         lines.append("")
         lines.append("[[member]]")
