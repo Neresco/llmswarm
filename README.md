@@ -28,7 +28,9 @@ local host** (loopback): the UI and all `/api/*` management routes return 403
 for remote clients, while the OpenAI-compatible API (`/v1/chat/completions`,
 `/v1/completions`, `/v1/models`, `/health`) stays open so you can share a link.
 Raw config at `/api/config` (loopback); stats at `/api/stats` and
-`/api/horde_stats` (loopback).
+`/api/horde_stats` (loopback). Horde stats also expose `faults`, `timeouts`,
+`judge_503_retries`, `judge_fallbacks`, `pop_failures`, `submit_failures`,
+and `last_fault`.
 
 ## Serving chat UIs (SillyTavern)
 

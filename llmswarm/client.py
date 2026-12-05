@@ -80,27 +80,35 @@ def horde_text_generate(cluster, api_key, model, prompt, max_length=2048,
     if not job_id:
         raise RuntimeError(f"horde async returned no id: {res}")
     status_url = cluster + "/api/v2/generate/text/status/" + job_id
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        time.sleep(poll_interval)
-        creq = urllib.request.Request(status_url, headers=hdrs)
-        with urllib.request.urlopen(creq, timeout=30) as r:
-            cres = json.loads(r.read())
-        if cres.get("faulted"):
-            raise RuntimeError(f"horde text job {job_id} faulted: {cres}")
-        gens = cres.get("generations") or []
-        if gens:
-            text = gens[0].get("text", "")
-            if text.strip():
-                return text
+    completed = False
+    t0 = time.monotonic()
     try:
-        creq = urllib.request.Request(status_url, headers=hdrs, method="DELETE")
-        with urllib.request.urlopen(creq, timeout=30):
-            pass
-    except Exception as e:
-        print(f"[horde] could not cancel text job {job_id}: {e}",
-              file=sys.stderr)
-    raise TimeoutError(f"horde text job {job_id} not ready within {timeout}s")
+        while time.monotonic() - t0 < timeout:
+            remaining = timeout - (time.monotonic() - t0)
+            time.sleep(min(max(0.0, poll_interval), max(0.0, remaining)))
+            creq = urllib.request.Request(status_url, headers=hdrs)
+            poll_timeout = max(1, min(30, int(remaining) or 1))
+            with urllib.request.urlopen(creq, timeout=poll_timeout) as r:
+                cres = json.loads(r.read())
+            if cres.get("faulted"):
+                raise RuntimeError(f"horde text job {job_id} faulted: {cres}")
+            gens = cres.get("generations") or []
+            if gens:
+                text = gens[0].get("text", "")
+                if text.strip():
+                    completed = True
+                    return text
+        raise TimeoutError(f"horde text job {job_id} not ready within {timeout}s")
+    finally:
+        if not completed:
+            try:
+                creq = urllib.request.Request(status_url, headers=hdrs,
+                                              method="DELETE")
+                with urllib.request.urlopen(creq, timeout=5):
+                    pass
+            except Exception as e:
+                print(f"[horde] could not cancel text job {job_id}: {e}",
+                      file=sys.stderr)
 
 
 def _horde_call(fleet, name, m, prompt, max_length, temperature, min_p, timeout):

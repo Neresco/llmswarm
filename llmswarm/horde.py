@@ -50,6 +50,46 @@ def _pop_body(worker_id, model_name, pop_models, max_length, max_context,
     }
 
 
+STAT_COUNTERS = ("faults", "submit_failures", "pop_failures", "timeouts",
+                 "judge_503_retries", "judge_fallbacks", "jobs_started",
+                 "jobs_faulted", "jobs_submitted", "jobs_abandoned")
+
+
+def new_horde_stats(started_wall):
+    """Initial stats shape, including the operational counters."""
+    stats = {"jobs": 0, "kudos_earned": 0.0, "kudos_last": 0.0,
+             "kudos_avg_per_job": 0.0, "kudos_paid": 0.0,
+             "tokens_in": 0, "tokens_out": 0, "total_chars": 0,
+             "uptime_s": 0.0, "uptime_human": "00:00:00",
+             "avg_job_time_s": 0.0, "last_job": None,
+             "started": started_wall, "last_fault": None}
+    for key in STAT_COUNTERS:
+        stats[key] = 0
+    return stats
+
+
+def _log(event, **fields):
+    print(json.dumps({"ts": round(time.time(), 3), "event": event, **fields}),
+          file=sys.stderr)
+
+
+def _remaining(deadline):
+    """Seconds left before a monotonic deadline, never negative."""
+    return max(0.0, deadline - time.monotonic())
+
+
+def _bounded_sleep(deadline, seconds, reserve=0.0):
+    """Sleep no longer than the remaining budget minus reserve."""
+    time.sleep(min(max(0.0, seconds),
+                   max(0.0, _remaining(deadline) - reserve)))
+
+
+def _bounded_timeout(deadline, requested, reserve=0.0):
+    """urlopen timeout capped by the remaining budget minus reserve."""
+    return max(1, min(int(requested),
+                      int(_remaining(deadline) - reserve) or 1))
+
+
 def run_horde(state):
     """Worker mode: poll an external horde cluster, process jobs locally, submit back.
     The endpoints stay; horde-triggered requests are marked HORDEREQ_<job id>.
@@ -80,12 +120,9 @@ def run_horde(state):
     judge = scfg.get("judge")
     alt_judge = hcfg.get("alt_judge", "")
 
-    state["horde_stats"] = {"jobs": 0, "kudos_earned": 0.0, "kudos_last": 0.0,
-                            "kudos_avg_per_job": 0.0, "kudos_paid": 0.0,
-                            "tokens_in": 0, "tokens_out": 0, "total_chars": 0,
-                            "uptime_s": 0.0, "uptime_human": "00:00:00",
-                            "avg_job_time_s": 0.0, "last_job": None,
-                            "started": time.time()}
+    started_wall = time.time()
+    session_start = time.monotonic()
+    state["horde_stats"] = new_horde_stats(started_wall)
     server = _make_server(state)[0]
 
     def _stop(signum, frame):
@@ -129,10 +166,15 @@ def run_horde(state):
             time.sleep(2)
 
     exitcounter = punishcounter = 0
-    session_start = time.time()
     kudos_earned = 0.0
     jobs_done = 0
     stats_lock = threading.Lock()
+
+    def bump_stat(name, amount=1):
+        with stats_lock:
+            stats = state.get("horde_stats") or {}
+            stats[name] = stats.get(name, 0) + amount
+            state["horde_stats"] = stats
 
     def punish():
         nonlocal punishcounter
@@ -142,33 +184,56 @@ def run_horde(state):
     # One job end-to-end (fan-out + judge + submit) runs in its own worker thread so
     # queued jobs overlap: while job A is being judged/submitted, job B's member
     # fan-out can already be generating. Bounded by `concurrency`.
-    def fault(j, why):
+    def fault(j, why, outcome=None):
         # Submitting faulted quickly is better than letting the job expire on the
         # master: an expired (dropped) job counts against us, a faulted one does not.
+        job_id = str(j.get("id") or "")
+        if outcome is not None:
+            outcome["settled"] = True
+        bump_stat("faults")
+        bump_stat("jobs_faulted")
+        with stats_lock:
+            stats = state.get("horde_stats") or {}
+            stats["last_fault"] = why
+            state["horde_stats"] = stats
+        _log("horde.fault", job_id=job_id, why=why)
         try:
             api("POST", "/api/v2/generate/text/submit",
                 {"id": j.get("id"), "generation": "", "state": "faulted", "seed": -1})
         except Exception as e:
-            print(f"[horde] faulted submit failed: {e}", file=sys.stderr)
+            bump_stat("submit_failures")
+            _log("horde.fault_submit_failed", job_id=job_id, error=str(e))
 
     def process_job(j):
         nonlocal kudos_earned, jobs_done, in_flight
+        outcome = {"settled": False}
         with stats_lock:
             in_flight += 1
+        bump_stat("jobs_started")
         try:
-            _process_job(j)
+            _process_job(j, outcome)
+        except Exception as e:
+            _log("horde.job_exception",
+                 job_id=str(j.get("id") or ""), error=str(e))
         finally:
+            if not outcome["settled"]:
+                bump_stat("jobs_abandoned")
+                fault(j, "unhandled job failure", outcome)
+            bbh = state.get("bb_horde")
+            if bbh:
+                bbh.delete_by_problem("horde:" + str(j.get("id")))
             with stats_lock:
                 in_flight -= 1
 
-    def _process_job(j):
+    def _process_job(j, outcome):
         nonlocal kudos_earned, jobs_done
         payload = j["payload"] if isinstance(j.get("payload"), dict) else {}
         prompt = payload.get("prompt") or j.get("prompt", "")
         if not prompt:
             punish()
+            fault(j, "empty prompt", outcome)
             return
-        t_job = time.time()
+        t_job = time.monotonic()
         # Hard deadline: submit (even faulted) before the master's job timeout so
         # the job is never counted as dropped.
         deadline = t_job + job_timeout
@@ -195,11 +260,11 @@ def run_horde(state):
         def raw_one(nm):
             try:
                 # per-member timeout: leave judge_reserve for the merge step
-                rem = deadline - time.time() - judge_reserve
+                rem = _remaining(deadline) - judge_reserve
                 ans = raw_complete(state["fleet"], nm, prompt,
                                    params={**payload, "genkey": genkey},
                                    max_length=job_max_length, min_p=min_p,
-                                   temperature=temp, timeout=max(10, int(rem)))
+                                   temperature=temp, timeout=max(1, int(rem)))
                 out = (ans or "").strip() or None
                 if out and bbh:
                     bbh.put("answer", nm, job_tag, out)
@@ -212,11 +277,12 @@ def run_horde(state):
                     candidates[nm] = ans
         if not candidates:
             punish()
-            fault(j, "no member answers")
+            fault(j, "no member answers", outcome)
             return
-        if time.time() > deadline - 10:
+        if _remaining(deadline) < 10:
             # generation ate the budget; fault now rather than expire mid-judge
-            fault(j, "deadline reached before merge")
+            bump_stat("timeouts")
+            fault(j, "deadline reached before merge", outcome)
             flush_job()
             return
         merged = "\n\n".join(f"[{nm}] {ans[:600]}" for nm, ans in candidates.items())
@@ -250,7 +316,7 @@ def run_horde(state):
         judge_used = None
         for jm in judge_names:
             for attempt in range(2):
-                rem = int(deadline - time.time())
+                rem = int(_remaining(deadline))
                 if rem < 10:
                     break
                 try:
@@ -263,6 +329,9 @@ def run_horde(state):
                     jerr = e
                     if e.code != 503:
                         break
+                    bump_stat("judge_503_retries")
+                    _log("horde.judge_503", job_id=str(j.get("id") or ""),
+                         member=jm, attempt=attempt + 1)
                     # honour koboldcpp's "try again in N seconds"
                     delay = 2.0 * (attempt + 1)
                     try:
@@ -272,10 +341,9 @@ def run_horde(state):
                             delay = int(m.group(1)) + 1.0
                     except Exception:
                         pass
-                    rem_f = deadline - time.time() - 10
-                    if rem_f <= 0:
+                    if _remaining(deadline) <= 10:
                         break
-                    time.sleep(min(delay, rem_f))
+                    _bounded_sleep(deadline, delay, reserve=10)
                 except Exception as e:
                     jerr = e
                     break
@@ -285,6 +353,9 @@ def run_horde(state):
             # Judges busy/rate-limited: submit the longest raw answer. One
             # model's reply earns kudos; a faulted job punishes us, and the
             # punish storm maintenance-flagged the worker on the master.
+            bump_stat("judge_fallbacks")
+            _log("horde.judge_fallback", job_id=str(j.get("id") or ""),
+                 reason=str(jerr))
             final = max(candidates.values(), key=len)
             judge_used = "(raw)"
             print(f"[horde] job {str(j.get('id'))[:8]} judge failed ({jerr}); "
@@ -293,12 +364,7 @@ def run_horde(state):
             # fall back to the best raw candidate rather than submit empty
             final = next(iter(candidates.values()))
         if not final or not final.strip():
-            try:
-                api("POST", "/api/v2/generate/text/submit",
-                    {"id": j.get("id"), "generation": "", "state": "faulted", "seed": -1})
-            except Exception as e:
-                punish()
-                print(f"[horde] faulted submit failed: {e}", file=sys.stderr)
+            fault(j, "empty final answer", outcome)
             flush_job()
             return
         # Judge output goes on the horde board right before it is sent out,
@@ -310,29 +376,35 @@ def run_horde(state):
                       {"id": j.get("id"), "generation": final, "seed": 0})
         except Exception as e:
             punish()
+            bump_stat("submit_failures")
             body = ""
             if getattr(e, "read", None):
                 try:
                     body = e.read().decode(errors="replace")[:200]
                 except Exception:
                     pass
+            _log("horde.submit_failed", job_id=str(j.get("id") or ""),
+                 error=str(e), body=body)
             print(f"[horde] submit failed: {e} {body}", file=sys.stderr)
             flush_job()
-            return
+            return  # process_job faults it when outcome is still unsettled
         # Sent to the requester: flush this job's entries from the horde board.
         flush_job()
+        outcome["settled"] = True
+        bump_stat("jobs_submitted")
         reward = float(sub.get("reward", 1.0) or 0)
-        elapsed = time.time() - t_job
+        elapsed = time.monotonic() - t_job
         with stats_lock:
             kudos_earned += reward
             jobs_done += 1
             prev = state.get("horde_stats") or {}
             total_chars = prev.get("total_chars", 0) + len(final or "")
             total_job_time = prev.get("total_job_time", 0.0) + elapsed
-            uptime = time.time() - session_start
+            uptime = time.monotonic() - session_start
             avg_kudos = kudos_earned / jobs_done if jobs_done else 0.0
             avg_time = total_job_time / jobs_done if jobs_done else 0.0
             state["horde_stats"] = {
+                **{k: prev.get(k, 0) for k in STAT_COUNTERS},
                 "jobs": jobs_done,
                 "kudos_earned": round(kudos_earned, 2),
                 "kudos_last": round(reward, 2),
@@ -353,8 +425,12 @@ def run_horde(state):
                     "members": len(candidates),
                     "judge": judge_used,
                 },
-                "started": session_start,
+                "started": prev.get("started", started_wall),
+                "last_fault": prev.get("last_fault"),
             }
+        _log("horde.submitted", job_id=str(j.get("id") or ""),
+             reward=round(reward, 2), elapsed_s=round(elapsed, 2),
+             judge=judge_used)
         print(f"[horde] job {str(j.get('id'))[:8]}: +{reward:.2f} kudos "
               f"| session {kudos_earned:.2f} kudos over {jobs_done} jobs "
               f"({avg_kudos:.2f}/job) | uptime {_fmt_uptime(uptime)} | "
@@ -399,6 +475,8 @@ def run_horde(state):
                 concurrency, hcfg))
         except Exception as e:
             punish()
+            bump_stat("pop_failures")
+            _log("horde.pop_failed", error=str(e))
             print(f"[horde] pop failed: {e}; waiting 10s", file=sys.stderr)
             time.sleep(10)
             continue

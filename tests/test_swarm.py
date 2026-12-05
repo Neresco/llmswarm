@@ -19,6 +19,7 @@ import llmswarm as swarm
 from llmswarm import agent as agent_mod
 from llmswarm import cli as cli_mod
 from llmswarm import client
+from llmswarm import horde as horde_mod
 from llmswarm import server as server_mod
 
 
@@ -665,6 +666,59 @@ def test_show_details_uses_text_content():
     print("\u2713 test_show_details_uses_text_content passed")
 
 
+def test_deadline_helpers_clamp_to_remaining():
+    """Deadline helpers never sleep or wait past the remaining budget."""
+    deadline = time.monotonic() + 0.01
+    assert 0.0 <= horde_mod._remaining(deadline) <= 0.02
+    slept = []
+    orig_sleep = horde_mod.time.sleep
+    horde_mod.time.sleep = lambda seconds: slept.append(seconds)
+    try:
+        horde_mod._bounded_sleep(deadline, 5)
+    finally:
+        horde_mod.time.sleep = orig_sleep
+    assert slept and slept[0] <= 0.02
+    assert horde_mod._bounded_timeout(deadline, 30) == 1
+    print("\u2713 test_deadline_helpers_clamp_to_remaining passed")
+
+
+def test_horde_stats_exposes_counters():
+    """Operational counters are part of /api/horde_stats from startup."""
+    stats = horde_mod.new_horde_stats(123.0)
+    for key in horde_mod.STAT_COUNTERS:
+        assert stats[key] == 0
+    assert stats["started"] == 123.0
+    assert stats["last_fault"] is None
+    print("\u2713 test_horde_stats_exposes_counters passed")
+
+
+def test_horde_text_generate_cancel_on_fault():
+    """A faulted job is cancelled too, not only a timed-out one."""
+    requests = []
+    def fake_urlopen(req, timeout=30):
+        requests.append(req)
+        if req.full_url.endswith("/async"):
+            return _FakeResp({"id": "job-fault"})
+        if "/status/job-fault" in req.full_url:
+            return _FakeResp({"faulted": True})
+        raise AssertionError("unexpected url " + req.full_url)
+    orig = client.urllib.request.urlopen
+    client.urllib.request.urlopen = fake_urlopen
+    try:
+        try:
+            client.horde_text_generate("http://cluster", "key", "M", "p",
+                                       timeout=1, poll_interval=0.001)
+        except RuntimeError as e:
+            assert "faulted" in str(e)
+        else:
+            raise AssertionError("expected RuntimeError")
+    finally:
+        client.urllib.request.urlopen = orig
+    assert any(r.get_method() == "DELETE" and
+               r.full_url.endswith("/status/job-fault") for r in requests)
+    print("\u2713 test_horde_text_generate_cancel_on_fault passed")
+
+
 if __name__ == "__main__":
     print("Running LLMSwarm tests...\n")
     
@@ -694,5 +748,8 @@ if __name__ == "__main__":
     test_remote_api_requires_token()
     test_execute_tool_scoped()
     test_show_details_uses_text_content()
+    test_deadline_helpers_clamp_to_remaining()
+    test_horde_stats_exposes_counters()
+    test_horde_text_generate_cancel_on_fault()
     
     print("\n✓ All tests passed!")
