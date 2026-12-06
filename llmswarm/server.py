@@ -9,6 +9,8 @@ import threading
 import time
 import urllib.request
 import uuid
+from http.cookies import SimpleCookie
+from urllib.parse import parse_qs, urlsplit
 
 from .agent import run_agent_swarm
 from .client import (CLIENT_AGENT, PASS_PARAMS, chat_with_tools,
@@ -74,19 +76,69 @@ def _is_loopback(peer):
         return False
 
 
-def _remote_authorized(peer, headers, cfg):
-    """Loopback is trusted; remote clients need a configured bearer token."""
+UI_TOKEN_COOKIE = "llswarm_token"
+
+
+def _is_management_path(path):
+    route = path.split("?", 1)[0]
+    return route == "/" or route == "/ui" or route.startswith("/api/")
+
+
+def _query_token(path):
+    try:
+        values = parse_qs(urlsplit(path).query).get("token")
+        return values[0] if values else ""
+    except Exception:
+        return ""
+
+
+def _cookie_token(headers):
+    raw = headers.get("Cookie", "")
+    if not raw:
+        return ""
+    try:
+        cookie = SimpleCookie()
+        cookie.load(raw)
+        morsel = cookie.get(UI_TOKEN_COOKIE)
+        return morsel.value if morsel else ""
+    except Exception:
+        return ""
+
+
+def _ui_cookie_header(token, headers):
+    proto = headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+    secure = "; Secure" if proto == "https" else ""
+    return (f"{UI_TOKEN_COOKIE}={token}; Path=/; HttpOnly; "
+            f"SameSite=Strict{secure}; Max-Age=86400")
+
+
+def _management_allowed(peer, cfg, path):
+    """Management routes are loopback-only unless allow_remote_ui is true."""
+    if _is_loopback(peer):
+        return True
+    if not _is_management_path(path):
+        return True
+    return cfg.get("serve", {}).get("allow_remote_ui") is True
+
+
+def _remote_authorized(peer, headers, cfg, query_token=""):
+    """Loopback is trusted; remote clients need the configured api_token."""
     if _is_loopback(peer):
         return True
     token = cfg.get("serve", {}).get("api_token", "")
     if not token:
         return False
-    supplied = headers.get("Authorization", "")
-    if supplied.startswith("Bearer "):
-        supplied = supplied[7:]
-    else:
-        supplied = headers.get("X-API-Key", "")
-    return hmac.compare_digest(str(supplied), str(token))
+    candidates = []
+    if query_token:
+        candidates.append(query_token)
+    auth = headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        candidates.append(auth[7:])
+    elif headers.get("X-API-Key"):
+        candidates.append(headers["X-API-Key"])
+    candidates.append(_cookie_token(headers))
+    return any(hmac.compare_digest(str(candidate), str(token))
+               for candidate in candidates if candidate)
 
 
 def _public_config(cfg, fleet):
@@ -139,26 +191,18 @@ def make_handler(state):
         def log_message(self, fmt, *a):
             sys.stderr.write("[serve] %s %s\n" % (self.address_string(), fmt % a))
 
-        def _local_only_blocked(self):
-            """The UI (/, /ui) and /api/* management routes are reachable only from
-            loopback (127.0.0.1 / ::1), so the OpenAI-compatible API can be shared
-            over the LAN while the management interface stays private.
-            Returns True when the request should be rejected."""
-            p = self.path
-            is_local_only = (p == "/" or p == "/ui" or p.startswith("/api/"))
-            if not is_local_only:
-                return False
-            try:
-                return not ipaddress.ip_address(self.client_address[0]).is_loopback
-            except Exception:
-                # unparseable peer address: treat as non-local (safer default)
-                return True
+        def _local_only_blocked(self, route=None):
+            """Management routes are loopback-only unless allow_remote_ui is true."""
+            route = route or self.path
+            return not _management_allowed(self.client_address[0],
+                                          state["cfg"], route)
 
-        def _remote_api_authorized(self):
+        def _remote_api_authorized(self, query_token=""):
             return _remote_authorized(self.client_address[0], self.headers,
-                                      state["cfg"])
+                                      state["cfg"], query_token=query_token)
 
         def _send(self, code, payload, sse=False):
+            extra = getattr(self, "_extra_headers", {}) or {}
             if sse:
                 chunk = {
                     "id": "swarm-%d" % int(time.time()),
@@ -174,6 +218,8 @@ def make_handler(state):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Content-Length", str(len(body)))
+                for key, value in extra.items():
+                    self.send_header(key, value)
                 self.end_headers()
                 self.wfile.write(body)
             else:
@@ -183,6 +229,8 @@ def make_handler(state):
                                  "text/html" if body.lstrip().startswith(b"<!doctype")
                                  else "application/json")
                 self.send_header("Content-Length", str(len(body)))
+                for key, value in extra.items():
+                    self.send_header(key, value)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -298,16 +346,24 @@ def make_handler(state):
         _details_store(state)
         
         def do_GET(self):
-            if self._local_only_blocked():
+            route = self.path.split("?", 1)[0]
+            self._extra_headers = {}
+            if self._local_only_blocked(route):
                 self._send(403, {"error": "this endpoint is only available from the local host (127.0.0.1)"})
                 return
-            if not self._remote_api_authorized():
+            query_token = (_query_token(self.path)
+                           if _is_management_path(route) else "")
+            if not self._remote_api_authorized(query_token):
                 self._send(401, {"error": "authorization required for remote API"})
                 return
-            if self.path in ("/v1/models", "/v1/models/", "/models"):
+            if query_token:
+                self._extra_headers = {
+                    "Set-Cookie": _ui_cookie_header(query_token, self.headers),
+                    "Cache-Control": "no-store"}
+            if route in ("/v1/models", "/v1/models/", "/models"):
                 self._send(200, {"object": "list", "data": [
                     {"id": "swarm", "object": "model", "owned_by": "llmswarm"}]})
-            elif self.path.startswith("/api/last_details"):
+            elif route.startswith("/api/last_details"):
                 query = self.path.split("?", 1)[1] if "?" in self.path else ""
                 rid = None
                 for part in query.split("&"):
@@ -315,16 +371,16 @@ def make_handler(state):
                     if key == "request_id":
                         rid = value
                 self._send(200, json.dumps(read_details(state, rid)).encode())
-            elif self.path in ("/api/stats", "/api/horde", "/api/horde_stats"):
+            elif route in ("/api/stats", "/api/horde", "/api/horde_stats"):
                 stats = state.get("horde_stats", {})
                 if stats:
                     self._send(200, json.dumps(stats).encode())
                 else:
                     self._send(200, {"error": "serve mode: no horde stats"})
-            elif self.path == "/api/config":
+            elif route == "/api/config":
                 self._send(200, json.dumps(
                     _public_config(state["cfg"], state["fleet"])).encode())
-            elif self.path == "/api/horde_models":
+            elif route == "/api/horde_models":
                 # Live text-model roster proxied from the cluster (same query
                 # KoboldHordeOverseer uses). There is no public roster WITHOUT
                 # the type=text filter -- /api/v2/status/models alone returns
@@ -371,9 +427,9 @@ def make_handler(state):
                     "has_key": bool(hcfg.get("api_key")),
                     "source": source,
                 }).encode())
-            elif self.path == "/health":
+            elif route == "/health":
                 self._send(200, {"status": "ok"})
-            elif self.path == "/api/metrics":
+            elif route == "/api/metrics":
                 # Per-member latency and success stats
                 metrics = {}
                 fleet = state["fleet"]
@@ -396,28 +452,36 @@ def make_handler(state):
                     "total_members": len(metrics),
                     "timestamp": time.time(),
                 })
-            elif self.path in ("/ui", "/"):
+            elif route in ("/ui", "/"):
                 self._send(200, UI_HTML.encode())
             else:
                 self._send(404, {"error": "no route; try /v1/chat/completions or /ui"})
 
         def do_POST(self):
-            if self._local_only_blocked():
+            route = self.path.split("?", 1)[0]
+            self._extra_headers = {}
+            if self._local_only_blocked(route):
                 self._send(403, {"error": "this endpoint is only available from the local host (127.0.0.1)"})
                 return
-            if not self._remote_api_authorized():
+            query_token = (_query_token(self.path)
+                           if _is_management_path(route) else "")
+            if not self._remote_api_authorized(query_token):
                 self._send(401, {"error": "authorization required for remote API"})
                 return
-            if self.path == "/api/save":
+            if query_token:
+                self._extra_headers = {
+                    "Set-Cookie": _ui_cookie_header(query_token, self.headers),
+                    "Cache-Control": "no-store"}
+            if route == "/api/save":
                 self._save(self._read_body())
                 return
-            if self.path == "/api/toggle":
+            if route == "/api/toggle":
                 self._toggle(self._read_body())
                 return
-            is_completion = self.path in ("/v1/completions", "/completions")
-            if self.path not in ("/v1/chat/completions", "/v1/completions",
-                                 "/completions"):
-                self._send(404, {"error": "unknown endpoint " + self.path})
+            is_completion = route in ("/v1/completions", "/completions")
+            if route not in ("/v1/chat/completions", "/v1/completions",
+                             "/completions"):
+                self._send(404, {"error": "unknown endpoint " + route})
                 return
             try:
                 req = self._read_body()

@@ -18,7 +18,8 @@ BLACKBOARD_KEYS = {"path", "retention_days"}
 SERVE_KEYS = {"host", "port", "mode", "reasoning", "spread_roles",
               "swarm_planner", "swarm_critic", "swarm_synth",
               "member_timeout", "judge", "judge_prompt",
-              "api_token", "agent_tools", "agent_tool_root"}
+              "api_token", "allow_remote_ui", "agent_tools",
+              "agent_tool_root"}
 HORDE_KEYS = ("cluster", "api_key", "name_prefix", "worker_id",
               "poll_interval", "max_length", "max_context_length",
               "concurrency", "job_timeout", "judge_reserve",
@@ -131,6 +132,10 @@ def validate_config(cfg):
     alt_judge = hcfg.get("alt_judge")
     if alt_judge and alt_judge not in seen_names:
         issues.append(f"ERROR: Horde alt_judge '{alt_judge}' not found in members")
+
+    allow_remote_ui = serve.get("allow_remote_ui")
+    if allow_remote_ui is not None and not isinstance(allow_remote_ui, bool):
+        issues.append("WARNING: serve.allow_remote_ui must be a boolean")
 
     agent_tools = serve.get("agent_tools", [])
     if isinstance(agent_tools, str):
@@ -274,6 +279,9 @@ def serialize_toml(cfg, members_rows):
         lines.append("judge_prompt = " + toml_str(scfg["judge_prompt"]))
     if scfg.get("api_token"):
         lines.append("api_token = " + toml_str(scfg["api_token"]))
+    if scfg.get("allow_remote_ui") is not None:
+        lines.append("allow_remote_ui = " +
+                     ("true" if scfg["allow_remote_ui"] else "false"))
     if scfg.get("agent_tools") is not None:
         lines.append("agent_tools = " + toml_str(scfg["agent_tools"]))
     if scfg.get("agent_tool_root"):

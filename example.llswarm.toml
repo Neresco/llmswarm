@@ -27,6 +27,7 @@ member_timeout = 0.0       # per-member timeout for serve-mode fan-out (0 = off)
 judge = "Hemmingway_Qwen-27B"
 # Remote /v1/* clients need Authorization: Bearer <api_token> when host is not loopback.
 # api_token = "change-me"
+# allow_remote_ui = false      # true = WebUI via reverse proxy, still needs api_token
 # Agent tools are opt-in: read, ls, grep, write, bash.
 agent_tools = []
 agent_tool_root = ".swarm/agent_work"

@@ -49,6 +49,7 @@ port = 5100
 mode = "swarm"        # ensemble (default) | swarm | solo | agent
 judge = "bravo"       # merger for ensemble/agent modes
 # api_token = "change-me"          # required for remote /v1/* access
+# allow_remote_ui = false          # true = WebUI via reverse proxy, still needs token
 agent_tools = []                   # opt-in: read, ls, grep, write, bash
 agent_tool_root = ".swarm/agent_work"
 spread_roles = true   # swarm: planner/critic/synth on distinct members
@@ -58,11 +59,17 @@ spread_roles = true   # swarm: planner/critic/synth on distinct members
 # swarm_synth   = "Hemmingway"
 ```
 
-The web UI and all `/api/*` routes stay loopback-only. The OpenAI-compatible
-`/v1/*` API also defaults to loopback; if you set `host` to a LAN address, set
-`api_token` and send `Authorization: Bearer <token>` (or `X-API-Key`) from remote
-clients. `/api/config` redacts `api_key` and `api_token` and only reports whether
-they are set. Agent tools are disabled by default: add only the names you want to
+By default the web UI and all `/api/*` routes are loopback-only. Set
+`allow_remote_ui = true` to serve them through an authenticated reverse proxy.
+The OpenAI-compatible `/v1/*` API also defaults to loopback; if you set `host`
+to a LAN address, set `api_token` and send `Authorization: Bearer <token>` (or
+`X-API-Key`) from remote clients. Remote UI access uses the same token: open
+`https://your-host/ui?token=<api_token>` once, and llswarm sets an HttpOnly
+cookie for subsequent UI requests. Remove `token` from the URL afterwards; URL
+tokens can appear in proxy and browser history/log files. Forward
+`X-Forwarded-Proto: https` from Nginx so the cookie gets the `Secure` flag.
+`/api/config` redacts `api_key` and `api_token` and only reports whether they
+are set. Agent tools are disabled by default: add only the names you want to
 `agent_tools`; `bash` runs without a shell and all file tools are confined to
 `agent_tool_root`.
 

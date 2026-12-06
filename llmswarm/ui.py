@@ -362,6 +362,9 @@ function showDetails(){
   }
 }
 
+if(location.search && new URLSearchParams(location.search).has('token')){
+  history.replaceState(null,'',location.pathname);
+}
 loadCfg();
 </script></body></html>"""
 

@@ -804,7 +804,8 @@ def test_onboarding_horde_keys():
     """Onboarding preserves the newer Horde and serve security keys."""
     src = (HERE / "onboarding.sh").read_text()
     for key in ("HORDE_CONTEXT_FIT", "HORDE_PRIORITY", "HORDE_NSFW",
-                "HORDE_REQUIRE_UPFRONT_KUDOS", "api_token", "agent_tools"):
+                "HORDE_REQUIRE_UPFRONT_KUDOS", "api_token",
+                "allow_remote_ui", "ALLOW_REMOTE_UI", "agent_tools"):
         assert key in src
     print("\u2713 test_onboarding_horde_keys passed")
 
@@ -847,6 +848,63 @@ def test_last_details_keyed_and_bounded():
     print("\u2713 test_last_details_keyed_and_bounded passed")
 
 
+def test_remote_management_allowance():
+    """allow_remote_ui relaxes the loopback rule for management routes only."""
+    off = {"serve": {}}
+    on = {"serve": {"allow_remote_ui": True}}
+    assert server_mod._management_allowed("127.0.0.1", off, "/api/config") is True
+    assert server_mod._management_allowed("192.168.1.20", off, "/api/config") is False
+    assert server_mod._management_allowed("192.168.1.20", on, "/api/config") is True
+    assert server_mod._management_allowed("192.168.1.20", on, "/v1/models") is True
+    print("\u2713 test_remote_management_allowance passed")
+
+
+def test_query_and_cookie_token_auth():
+    """UI query token, HttpOnly cookie, Bearer and X-API-Key all authenticate."""
+    cfg = {"serve": {"api_token": "secret", "allow_remote_ui": True}}
+    peer = "192.168.1.20"
+    assert server_mod._remote_authorized(peer, {}, cfg) is False
+    assert server_mod._remote_authorized(peer, {}, cfg,
+                                         query_token="secret") is True
+    assert server_mod._remote_authorized(peer, {}, cfg,
+                                         query_token="wrong") is False
+    assert server_mod._remote_authorized(
+        peer, {"Cookie": "llswarm_token=secret"}, cfg) is True
+    assert server_mod._remote_authorized(
+        peer, {"Authorization": "Bearer secret"}, cfg) is True
+    assert server_mod._remote_authorized(
+        peer, {}, {"serve": {}}, query_token="secret") is False
+    secure = server_mod._ui_cookie_header(
+        "secret", {"X-Forwarded-Proto": "https"})
+    assert "HttpOnly" in secure and "SameSite=Strict" in secure
+    assert "Secure" in secure
+    assert "Secure" not in server_mod._ui_cookie_header("secret", {})
+    print("\u2713 test_query_and_cookie_token_auth passed")
+
+
+def test_config_allow_remote_ui_roundtrip():
+    """allow_remote_ui is validated and preserved across save/reload."""
+    rows = [{"name": "m", "url": "http://x"}]
+    cfg = {"llama": {}, "serve": {"host": "127.0.0.1", "port": 5100,
+                                 "mode": "ensemble", "api_token": "x",
+                                 "allow_remote_ui": True},
+           "member": rows}
+    text = swarm.serialize_toml(cfg, rows)
+    assert "allow_remote_ui = true" in text
+    fd, path = tempfile.mkstemp(suffix=".toml")
+    os.close(fd)
+    try:
+        open(path, "w").write(text)
+        loaded, _, _ = swarm.load_config(path)
+        assert loaded["serve"]["allow_remote_ui"] is True
+    finally:
+        os.unlink(path)
+    issues = swarm.validate_config({"member": rows, "serve":
+                                    {"allow_remote_ui": "yes"}})
+    assert any("allow_remote_ui" in i for i in issues)
+    print("\u2713 test_config_allow_remote_ui_roundtrip passed")
+
+
 if __name__ == "__main__":
     print("Running LLMSwarm tests...\n")
     
@@ -886,5 +944,8 @@ if __name__ == "__main__":
     test_onboarding_horde_keys()
     test_request_context_isolated_between_threads()
     test_last_details_keyed_and_bounded()
+    test_remote_management_allowance()
+    test_query_and_cookie_token_auth()
+    test_config_allow_remote_ui_roundtrip()
     
     print("\n✓ All tests passed!")

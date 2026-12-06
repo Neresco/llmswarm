@@ -83,6 +83,7 @@ MODE="ensemble"
 JUDGE=""
 JUDGE_PROMPT=""
 API_TOKEN=""
+ALLOW_REMOTE_UI="n"
 AGENT_TOOLS=""
 AGENT_TOOL_ROOT=".swarm/agent_work"
 GPU_ENV="HIP_VISIBLE_DEVICES"
@@ -123,6 +124,7 @@ print(f"MODE={shlex.quote(s.get('mode','ensemble'))}")
 print(f"JUDGE={shlex.quote(s.get('judge',''))}")
 print(f"JUDGE_PROMPT={shlex.quote(s.get('judge_prompt',''))}")
 print(f"API_TOKEN={shlex.quote(s.get('api_token',''))}")
+print(f"ALLOW_REMOTE_UI={'y' if s.get('allow_remote_ui') is True else 'n'}")
 print(f"AGENT_TOOLS={shlex.quote(','.join(s.get('agent_tools',[]) or []))}")
 print(f"AGENT_TOOL_ROOT={shlex.quote(s.get('agent_tool_root','.swarm/agent_work'))}")
 print(f"SERVE_MEMBER_TIMEOUT={float(s.get('member_timeout',300)):.0f}")
@@ -199,6 +201,8 @@ else
     JUDGE=$(ask "judge member name (empty = supervisor default prompt)" "$JUDGE")
 fi
 JUDGE_PROMPT=$(ask "judge system prompt (empty = built-in)" "$JUDGE_PROMPT")
+API_TOKEN=$(ask_masked "remote API token (empty = local only)" "$API_TOKEN")
+ALLOW_REMOTE_UI=$(ask_yn "allow Web UI through reverse proxy (needs token)" "$ALLOW_REMOTE_UI")
 
 # ---------- 2b. horde ----------
 echo
@@ -340,6 +344,7 @@ fi
     [ -n "$JUDGE" ] && echo "judge = $(toml_q "$JUDGE")"
     [ -n "$JUDGE_PROMPT" ] && echo "judge_prompt = $(toml_q "$JUDGE_PROMPT")"
     [ -n "$API_TOKEN" ] && echo "api_token = $(toml_q "$API_TOKEN")"
+    echo "allow_remote_ui = $([ "$ALLOW_REMOTE_UI" = y ] && echo true || echo false)"
     echo "agent_tools = $(toml_array "$AGENT_TOOLS")"
     echo "agent_tool_root = $(toml_q "$AGENT_TOOL_ROOT")"
     echo "member_timeout = $SERVE_MEMBER_TIMEOUT"
